@@ -7,8 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from tempad.bundle import import_bundle
-from tempad.db import TemPadDB
-from tempad.snapshot import ShadowSnapshotter
+from tempad.engine import TemPadEngine
 
 
 def run_bundle_tests(
@@ -23,22 +22,23 @@ def run_bundle_tests(
         manifest = import_bundle(bundle_path, target)
         run_id = manifest["run"]["id"]
 
-        db = TemPadDB(target / ".tempad" / "tempad.db")
-        branches = db.list_branches(run_id)
+        engine = TemPadEngine(target)
+        branches = engine.db.list_branches(run_id)
         if not branches:
             errors.append(f"No branches found for run '{run_id}'")
             return {"ok": False, "run_id": run_id, "step_count": 0, "errors": errors}
 
         main_branch = next((b for b in branches if b["name"] == "main"), branches[0])
-        steps = db.list_steps(run_id, main_branch["id"])
+        steps = engine.db.list_steps(run_id, main_branch["id"])
         step_count = len(steps)
 
         if max_steps is not None and step_count > max_steps:
             errors.append(f"Step count {step_count} exceeds max_steps={max_steps}")
 
         if steps:
-            snap = ShadowSnapshotter(target)
-            snap.restore(steps[-1]["git_sha"])
+            last_sha = steps[-1]["git_sha"]
+            engine.snapshotter.restore(last_sha)
+            engine.db_snapshotter.restore(last_sha)
 
         for rel_file in assert_files or []:
             candidate = target / rel_file

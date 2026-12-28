@@ -9,7 +9,7 @@ import subprocess
 import uuid
 from pathlib import Path
 
-from tempad.backends.base import SnapshotBackend
+from tempad.backends.base import SnapshotBackend, is_ignored_path, load_ignore_patterns
 from tempad.backends.shadow_git import ShadowGitBackend
 
 
@@ -69,9 +69,10 @@ class CoWSnapshotBackend(SnapshotBackend):
         snap_root = self.snapshots_dir / snap_id
         snap_root.mkdir(parents=True, exist_ok=True)
 
+        patterns = load_ignore_patterns(self.workspace_dir)
         for item in self.workspace_dir.rglob("*"):
             rel = item.relative_to(self.workspace_dir)
-            if rel.parts and rel.parts[0] in {".tempad", ".git"}:
+            if is_ignored_path(rel, patterns):
                 continue
             if item.is_file():
                 self._copy_file_cow(item, snap_root / rel)
@@ -86,14 +87,14 @@ class CoWSnapshotBackend(SnapshotBackend):
         if not snap_root.exists():
             raise FileNotFoundError(f"CoW snapshot not found: {snapshot_id}")
 
-        # Remove workspace files outside .tempad and .git
-        for item in list(self.workspace_dir.iterdir()):
-            if item.name in {".tempad", ".git"}:
+        patterns = load_ignore_patterns(self.workspace_dir)
+        for item in list(self.workspace_dir.rglob("*")):
+            if not item.is_file():
                 continue
-            if item.is_dir():
-                shutil.rmtree(item)
-            else:
-                item.unlink()
+            rel = item.relative_to(self.workspace_dir)
+            if is_ignored_path(rel, patterns):
+                continue
+            item.unlink()
 
         for item in snap_root.rglob("*"):
             if item.is_file():

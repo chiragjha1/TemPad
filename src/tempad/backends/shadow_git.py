@@ -5,7 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from tempad.backends.base import SnapshotBackend
+from tempad.backends.base import SnapshotBackend, load_ignore_patterns
 
 
 class ShadowGitBackend(SnapshotBackend):
@@ -34,6 +34,12 @@ class ShadowGitBackend(SnapshotBackend):
             shell=False,
         )
 
+    def _sync_excludes(self) -> None:
+        exclude_file = self.git_dir / "info" / "exclude"
+        exclude_file.parent.mkdir(parents=True, exist_ok=True)
+        patterns = load_ignore_patterns(self.workspace_dir)
+        exclude_file.write_text("\n".join(patterns) + "\n", encoding="utf-8")
+
     def init(self, workspace_dir: Path | str | None = None) -> Path:
         if workspace_dir is not None:
             self.workspace_dir = Path(workspace_dir).resolve()
@@ -51,20 +57,14 @@ class ShadowGitBackend(SnapshotBackend):
                 shell=False,
             )
 
-        exclude_file = self.git_dir / "info" / "exclude"
-        exclude_file.parent.mkdir(parents=True, exist_ok=True)
-        excludes = [".tempad/", ".git/"]
-        existing = exclude_file.read_text(encoding="utf-8") if exclude_file.exists() else ""
-        lines = [line.strip() for line in existing.splitlines() if line.strip()]
-        for entry in excludes:
-            if entry not in lines:
-                lines.append(entry)
-        exclude_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._sync_excludes()
         return self.git_dir
 
     def capture(self, step_label: str) -> str:
         if not self.git_dir.exists():
             self.init()
+        else:
+            self._sync_excludes()
         self._run_git(["add", "-A"])
         self._run_git(
             [

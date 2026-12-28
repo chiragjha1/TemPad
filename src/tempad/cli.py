@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
+import shutil
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -65,15 +68,24 @@ def init_cmd(workspace_dir: str, backend: str) -> None:
 
 
 @main.command("run")
-@click.option("--name", required=True, help="Human-readable name for the run.")
+@click.option("--name", default=None, help="Human-readable name for a new run.")
+@click.option("--run", "run_id_opt", default=None, help="Existing run ID to continue.")
+@click.option("--branch", "branch_opt", default=None, help="Existing branch name to continue.")
+@click.option(
+    "--continue",
+    "continue_head",
+    is_flag=True,
+    default=False,
+    help="Resume the active run/branch recorded in .tempad/HEAD.json.",
+)
 @click.option("--port", default=8787, show_default=True, type=int, help="Local proxy port.")
 @click.option(
     "--mode",
-    default="RECORD",
-    show_default=True,
-    type=click.Choice(["RECORD", "REPLAY"], case_sensitive=False),
-    help="Proxy mode.",
+    default=None,
+    type=click.Choice(["AUTO", "RECORD", "REPLAY"], case_sensitive=False),
+    help="Proxy mode (defaults to RECORD for new runs, AUTO when continuing).",
 )
+@click.option("--target", default=None, help="Upstream base URL for proxied requests.")
 @click.option(
     "--auto-checkpoint/--no-auto-checkpoint",
     default=True,
@@ -82,18 +94,59 @@ def init_cmd(workspace_dir: str, backend: str) -> None:
 )
 @click.argument("command", nargs=-1, required=True)
 def run_cmd(
-    name: str, port: int, mode: str, auto_checkpoint: bool, command: tuple[str, ...]
+    name: str | None,
+    run_id_opt: str | None,
+    branch_opt: str | None,
+    continue_head: bool,
+    port: int,
+    mode: str | None,
+    target: str | None,
+    auto_checkpoint: bool,
+    command: tuple[str, ...],
 ) -> None:
     """Execute a command under the local TemPad proxy and snapshot monitor."""
     ws = Path.cwd()
     newly_initialized = not (ws / ".tempad" / "config.json").exists()
     engine = TemPadEngine(ws)
-    started = engine.start_run(name)
-    if newly_initialized:
-        click.echo(f"[tempad] Auto-initialized .tempad/ ({engine.snapshotter.name})")
-    run_id = started["run"]["id"]
-    branch_id = started["branch"]["id"]
-    step_id = started["step"]["id"]
+
+    continuing = bool(continue_head or branch_opt or run_id_opt)
+    if continuing:
+        head = engine.get_head()
+        rid = run_id_opt or (head["run_id"] if head else _latest_run_id(engine))
+        if branch_opt:
+            br = engine.db.get_branch_by_name(rid, branch_opt)
+            if br is None:
+                avail = ", ".join(b["name"] for b in engine.db.list_branches(rid)) or "none"
+                raise click.ClickException(
+                    f"Branch '{branch_opt}' not found in run '{rid}'. Available branches: {avail}"
+                )
+        elif head and head["run_id"] == rid:
+            br = engine.db.get_branch(head["branch_id"]) or engine.db.get_branch_by_name(
+                rid, head["branch_name"]
+            )
+        else:
+            branches = engine.db.list_branches(rid)
+            br = next((b for b in branches if b["name"] == "main"), branches[0] if branches else None)
+        if br is None:
+            raise click.ClickException(f"No branches found in run '{rid}'.")
+        steps = engine.db.list_steps(rid, br["id"])
+        step_id = steps[-1]["id"] if steps else engine.record_step("init", run_id=rid, branch_id=br["id"])["id"]
+        run_id = rid
+        branch_id = br["id"]
+        branch_name = br["name"]
+        engine._save_head(run_id, branch_id, branch_name)
+        resolved_mode = (mode or "AUTO").upper()
+    else:
+        if not name:
+            name = "run"
+        started = engine.start_run(name)
+        if newly_initialized:
+            click.echo(f"[tempad] Auto-initialized .tempad/ ({engine.snapshotter.name})")
+        run_id = started["run"]["id"]
+        branch_id = started["branch"]["id"]
+        branch_name = started["branch"]["name"]
+        step_id = started["step"]["id"]
+        resolved_mode = (mode or "RECORD").upper()
 
     cp_lock = threading.Lock()
 
@@ -109,7 +162,8 @@ def run_cmd(
 
     app = create_proxy_app(
         db=engine.db,
-        mode=mode.upper(),
+        mode=resolved_mode,
+        default_target=target,
         run_id=run_id,
         branch_id=branch_id,
         step_id=step_id,
@@ -124,6 +178,7 @@ def run_cmd(
     env = os.environ.copy()
     env["TEMPAD_PROXY_URL"] = proxy_url
     env["OPENAI_BASE_URL"] = proxy_url
+    env["ANTHROPIC_BASE_URL"] = proxy_url
     env["TEMPAD_RUN_ID"] = run_id
     env["TEMPAD_BRANCH_ID"] = branch_id
 
@@ -143,7 +198,7 @@ def run_cmd(
         server.should_exit = True
         thread.join(timeout=3.0)
 
-    click.echo(f"[tempad] run={run_id} branch=main exit_code={exit_code}")
+    click.echo(f"[tempad] run={run_id} branch={branch_name} mode={resolved_mode} exit_code={exit_code}")
     if exit_code != 0:
         raise SystemExit(exit_code)
 
@@ -347,6 +402,71 @@ def ui_cmd(host: str, port: int) -> None:
 def mcp_cmd(workspace_dir: str) -> None:
     """Start the zero-dependency stdio MCP server for AI agents."""
     serve_stdio(Path(workspace_dir))
+
+
+def _dir_size_mb(path: Path) -> float:
+    if not path.exists():
+        return 0.0
+    total = sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    return round(total / (1024 * 1024), 3)
+
+
+@main.command("status")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
+def status_cmd(as_json: bool) -> None:
+    """Show active run/branch, snapshot backend, run count, and .tempad/ disk usage."""
+    ws = Path.cwd()
+    tempad_dir = ws / ".tempad"
+    if not tempad_dir.exists():
+        data = {"initialized": False, "head": None, "backend": None, "total_runs": 0, "size_mb": 0.0}
+        if as_json:
+            click.echo(json.dumps(data))
+        else:
+            click.echo("TemPad is not initialized in this directory. Run `tempad init`.")
+        return
+
+    engine = TemPadEngine(ws)
+    head = engine.get_head()
+    total_runs = len(engine.db.list_runs())
+    size_mb = _dir_size_mb(tempad_dir)
+    data = {
+        "initialized": True,
+        "head": head,
+        "backend": engine.snapshotter.name,
+        "total_runs": total_runs,
+        "size_mb": size_mb,
+    }
+    if as_json:
+        click.echo(json.dumps(data))
+        return
+    click.echo(f"Backend: {data['backend']}")
+    click.echo(f"Total runs: {total_runs}")
+    click.echo(f"Disk usage: {size_mb:.3f} MB")
+    if head:
+        click.echo(f"HEAD: run={head['run_id']} branch={head['branch_name']}")
+    else:
+        click.echo("HEAD: none")
+
+
+@main.command("clean")
+@click.option("--yes", "-y", is_flag=True, default=False, help="Skip confirmation prompt.")
+def clean_cmd(yes: bool) -> None:
+    """Remove .tempad/ data directory from the current workspace."""
+    tempad_dir = Path.cwd() / ".tempad"
+    if not tempad_dir.exists():
+        click.echo("Nothing to clean (.tempad/ does not exist).")
+        return
+    size_mb = _dir_size_mb(tempad_dir)
+    if not yes and not click.confirm(f"Remove .tempad/ ({size_mb:.3f} MB)?"):
+        click.echo("Aborted.")
+        return
+    def _force_remove(func, path, _exc) -> None:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+
+    gc.collect()
+    shutil.rmtree(tempad_dir, onexc=_force_remove)
+    click.echo(f"Removed .tempad/ (freed {size_mb:.3f} MB).")
 
 
 if __name__ == "__main__":

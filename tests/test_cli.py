@@ -89,3 +89,30 @@ def test_cli_workflow(tmp_path: Path, monkeypatch) -> None:
     res_demo = runner.invoke(main, ["demo"])
     assert res_demo.exit_code == 0
     assert "Branch Diff: main vs fix-jwt" in res_demo.output
+
+    # Branch continuation via --continue appends onto forked branch-c
+    script2 = tmp_path / "agent2.py"
+    script2.write_text(
+        "from pathlib import Path\nPath('cont.txt').write_text('forked\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    res_cont = runner.invoke(
+        main,
+        ["run", "--continue", "--port", "18788", "--", sys.executable, str(script2)],
+    )
+    assert res_cont.exit_code == 0, res_cont.output
+    assert "branch=branch-c" in res_cont.output
+    assert "mode=AUTO" in res_cont.output
+    j_log2 = json.loads(runner.invoke(main, ["log", "--json"]).output)
+    br_c = next(b for b in j_log2["branches"] if b["name"] == "branch-c")
+    assert len(br_c["steps"]) == 2
+
+    # status --json and clean --yes
+    j_status = json.loads(runner.invoke(main, ["status", "--json"]).output)
+    assert j_status["initialized"] is True
+    assert j_status["head"]["branch_name"] == "branch-c"
+    assert j_status["total_runs"] >= 1
+
+    res_clean = runner.invoke(main, ["clean", "--yes"])
+    assert res_clean.exit_code == 0
+    assert not (tmp_path / ".tempad").exists()

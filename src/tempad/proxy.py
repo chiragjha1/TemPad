@@ -17,10 +17,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from tempad.db import TemPadDB
 
 
-def canonical_request_hash(endpoint: str, body: Any) -> str:
-    """Compute canonical SHA-256 hash for an endpoint + JSON request body."""
+def canonical_request_hash(endpoint: str, body: Any, method: str = "POST") -> str:
+    """Compute canonical SHA-256 hash for an endpoint + JSON request body (method prefixed for non-POST)."""
     normalized = json.dumps(body, sort_keys=True, separators=(",", ":"))
-    payload = f"{endpoint}:{normalized}".encode("utf-8")
+    verb = method.upper()
+    prefix = "" if verb == "POST" else f"{verb}:"
+    payload = f"{prefix}{endpoint}:{normalized}".encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -104,8 +106,9 @@ def create_proxy_app(
             "step_id": state.step_id,
         }
 
-    @app.post("/{full_path:path}")
-    async def proxy_post(full_path: str, request: Request) -> Response:
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+    async def proxy_request(full_path: str, request: Request) -> Response:
+        method = request.method.upper()
         endpoint = "/" + full_path.lstrip("/")
         raw_body = await request.body()
         try:
@@ -113,7 +116,7 @@ def create_proxy_app(
         except Exception:
             parsed_body = {"_raw": raw_body.decode("utf-8", errors="replace")}
 
-        req_hash = canonical_request_hash(endpoint, parsed_body)
+        req_hash = canonical_request_hash(endpoint, parsed_body, method=method)
 
         # 1. Per-branch mock rule override
         mock = state.mock_rules.get(req_hash) or state.mock_rules.get(endpoint)
@@ -131,8 +134,8 @@ def create_proxy_app(
                 headers={"X-Tempad-Cache": "MOCK", "X-Tempad-Request-Hash": req_hash},
             )
 
-        # 2. REPLAY mode (or cache lookup first in hermetic mode)
-        if state.mode == "REPLAY" or state.hermetic:
+        # 2. REPLAY, AUTO, or hermetic cache lookup
+        if state.mode in {"REPLAY", "AUTO"} or state.hermetic:
             matches = state.db.find_llm_calls_by_hash(
                 req_hash,
                 run_id=state.run_id,
@@ -168,17 +171,18 @@ def create_proxy_app(
                     headers={"X-Tempad-Cache": "BLOCKED"},
                 )
 
-            return JSONResponse(
-                status_code=404,
-                content={
-                    "error": "tempad_cache_miss",
-                    "message": f"No cached response for {endpoint} (hash={req_hash}, cursor={cursor})",
-                    "request_hash": req_hash,
-                },
-                headers={"X-Tempad-Cache": "MISS"},
-            )
+            if state.mode == "REPLAY":
+                return JSONResponse(
+                    status_code=404,
+                    content={
+                        "error": "tempad_cache_miss",
+                        "message": f"No cached response for {endpoint} (hash={req_hash}, cursor={cursor})",
+                        "request_hash": req_hash,
+                    },
+                    headers={"X-Tempad-Cache": "MISS"},
+                )
 
-        # 3. RECORD mode
+        # 3. RECORD / AUTO cache-miss forwarding
         target_base = request.headers.get("X-Tempad-Target", state.default_target).rstrip("/")
         upstream_url = f"{target_base}{endpoint}"
         headers = {
@@ -189,13 +193,13 @@ def create_proxy_app(
 
         start = time.perf_counter()
         if state.http_client is not None:
-            upstream_resp = await state.http_client.post(
-                upstream_url, content=raw_body, headers=headers
+            upstream_resp = await state.http_client.request(
+                method, upstream_url, content=raw_body, headers=headers
             )
         else:
             async with httpx.AsyncClient(timeout=60.0) as client:
-                upstream_resp = await client.post(
-                    upstream_url, content=raw_body, headers=headers
+                upstream_resp = await client.request(
+                    method, upstream_url, content=raw_body, headers=headers
                 )
         latency_ms = int((time.perf_counter() - start) * 1000)
 

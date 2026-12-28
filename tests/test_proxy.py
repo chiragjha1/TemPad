@@ -159,3 +159,61 @@ def test_proxy_auto_checkpoint_callback(tmp_path: Path) -> None:
     assert len(steps) == 3
     assert len(db.list_llm_calls(steps[1]["id"])) == 1
     assert len(db.list_llm_calls(steps[2]["id"])) == 1
+
+
+def test_proxy_auto_mode_and_get_models(tmp_path: Path) -> None:
+    db = TemPadDB(tmp_path / ".tempad" / "tempad.db")
+    run = db.create_run("auto-mode")
+    branch = db.create_branch(run["id"], "main")
+    step = db.create_step(run["id"], branch["id"], 0, "init", "sha0")
+
+    upstream_calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        upstream_calls["n"] += 1
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "gpt-4o"}]})
+        return httpx.Response(200, json={"call": upstream_calls["n"]})
+
+    client_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = create_proxy_app(
+        db=db,
+        mode="AUTO",
+        default_target="https://upstream.local",
+        run_id=run["id"],
+        branch_id=branch["id"],
+        step_id=step["id"],
+        http_client=client_http,
+    )
+    with TestClient(app) as client:
+        # First POST misses -> forwards upstream & records
+        r1 = client.post("/v1/chat/completions", json={"prompt": "prefix"})
+        assert r1.status_code == 200
+        assert r1.headers["X-Tempad-Cache"] == "MISS"
+        assert upstream_calls["n"] == 1
+
+        # GET /v1/models works
+        g1 = client.get("/v1/models")
+        assert g1.status_code == 200
+        assert g1.json()["data"][0]["id"] == "gpt-4o"
+
+    # Second AUTO session replays cached POST with HIT, forwards new POST with MISS
+    app2 = create_proxy_app(
+        db=db,
+        mode="AUTO",
+        default_target="https://upstream.local",
+        run_id=run["id"],
+        branch_id=branch["id"],
+        step_id=step["id"],
+        http_client=client_http,
+    )
+    with TestClient(app2) as client:
+        hit = client.post("/v1/chat/completions", json={"prompt": "prefix"})
+        assert hit.status_code == 200
+        assert hit.headers["X-Tempad-Cache"] == "HIT"
+        assert upstream_calls["n"] == 2  # unchanged
+
+        miss = client.post("/v1/chat/completions", json={"prompt": "new"})
+        assert miss.status_code == 200
+        assert miss.headers["X-Tempad-Cache"] == "MISS"
+        assert upstream_calls["n"] == 3

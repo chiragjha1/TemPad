@@ -32,7 +32,9 @@ tempad ui
 ## CLI Commands
 
 - `tempad init [--dir <path>] [--backend auto|cow|git]`
-- `tempad run --name <name> [--port 8787] [--mode RECORD|REPLAY] [--auto-checkpoint|--no-auto-checkpoint] -- <cmd>`
+- `tempad run [--name <name>] [--run <id>] [--branch <name>] [--continue] [--port 8787] [--mode AUTO|RECORD|REPLAY] [--target <url>] [--auto-checkpoint|--no-auto-checkpoint] -- <cmd>`
+- `tempad status [--json]`
+- `tempad clean [--yes]`
 - `tempad log [--run <id>] [--json]`
 - `tempad diff <step_a> <step_b> [--json]`
 - `tempad branch-diff <branch_a> <branch_b> [--run <id>] [--json]`

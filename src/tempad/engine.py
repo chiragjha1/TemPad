@@ -31,6 +31,7 @@ class TemPadEngine:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.tempad_dir = self.workspace_dir / ".tempad"
         self.config_path = self.tempad_dir / "config.json"
+        self.head_path = self.tempad_dir / "HEAD.json"
         self.db_path = self.tempad_dir / "tempad.db"
         self.db = TemPadDB(self.db_path)
 
@@ -53,6 +54,31 @@ class TemPadEngine:
         self.active_branch_name: str | None = None
         self.active_step_num: int = 0
         self.active_step_id: str | None = None
+
+    def _save_head(self, run_id: str, branch_id: str, branch_name: str) -> None:
+        self.tempad_dir.mkdir(parents=True, exist_ok=True)
+        self.head_path.write_text(
+            json.dumps(
+                {"run_id": run_id, "branch_id": branch_id, "branch_name": branch_name},
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    def get_head(self) -> dict[str, str] | None:
+        if not self.head_path.exists():
+            return None
+        try:
+            data = json.loads(self.head_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and {"run_id", "branch_id", "branch_name"}.issubset(data):
+                return {
+                    "run_id": str(data["run_id"]),
+                    "branch_id": str(data["branch_id"]),
+                    "branch_name": str(data["branch_name"]),
+                }
+        except Exception:
+            return None
+        return None
 
     def init(self) -> None:
         self.tempad_dir.mkdir(parents=True, exist_ok=True)
@@ -81,6 +107,7 @@ class TemPadEngine:
         self.active_branch_name = branch["name"]
         self.active_step_num = 0
         self.active_step_id = step0["id"]
+        self._save_head(run["id"], branch["id"], branch["name"])
         return {"run": run, "branch": branch, "step": step0}
 
     def record_step(
@@ -134,6 +161,7 @@ class TemPadEngine:
         self.active_branch_name = br["name"]
         self.active_step_num = step["step_num"]
         self.active_step_id = step["id"]
+        self._save_head(run_id, br["id"], br["name"])
         return step
 
     def fork(
@@ -198,6 +226,7 @@ class TemPadEngine:
         self.active_branch_name = new_branch["name"]
         self.active_step_num = from_step
         self.active_step_id = last_new_step["id"]
+        self._save_head(run_id, new_branch["id"], new_branch["name"])
         return {"branch": new_branch, "step": last_new_step}
 
     def diff_steps(self, step_id_a: str, step_id_b: str) -> str:

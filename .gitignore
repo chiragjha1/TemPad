@@ -9,3 +9,8 @@ build/
 audit.txt
 BUILD_CHECKLIST.md
 *.tempad
+video/node_modules/
+out/
+*.mp3
+*.wav
+

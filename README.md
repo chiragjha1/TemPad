@@ -106,7 +106,9 @@ Available MCP tools: `tempad_checkpoint`, `tempad_rewind`, `tempad_fork`, `tempa
 | Command | What it does |
 | :--- | :--- |
 | `tempad init [--backend auto\|cow\|git]` | Create `.tempad/` SQLite store and snapshot backend. |
-| `tempad run --name <name> -- <cmd>` | Start local proxy, inject `OPENAI_BASE_URL` / `TEMPAD_PROXY_URL`, run command, and snapshot each step. |
+| `tempad run [--name <name>] [--continue] [--branch <b>] [--mode AUTO\|RECORD\|REPLAY] [--target <url>] -- <cmd>` | Start local proxy, inject `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, and `TEMPAD_PROXY_URL`, run command, and snapshot each step. |
+| `tempad status [--json]` | Show active run/branch from `HEAD.json`, backend name, total runs, and `.tempad/` disk usage. |
+| `tempad clean [--yes]` | Remove `.tempad/` and free local snapshot storage. |
 | `tempad log [--run <id>]` | Print steps, git SHAs, and branches. |
 | `tempad diff <step_a> <step_b>` | Unified file diff between two steps. |
 | `tempad branch-diff <branch_a> <branch_b>` | Compare step counts, tool divergence, latency/tokens, and file diffs across branches. |
