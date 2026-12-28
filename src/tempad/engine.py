@@ -1,0 +1,222 @@
+"""Core time-travel and branching engine for TemPad."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from tempad.backends import DatabaseSnapshotter, SnapshotBackend, get_backend
+from tempad.db import TemPadDB
+
+
+@dataclass
+class BranchVariant:
+    """Configuration for a parallel forked branch variant."""
+
+    name: str
+    model_override: str | None = None
+    system_prompt_override: str | None = None
+    tool_mocks: dict[str, Any] = field(default_factory=dict)
+    runner: Callable[[dict[str, Any], BranchVariant], Any] | None = None
+
+
+class TemPadEngine:
+    """Coordinates SQLite state store and pluggable snapshot backends."""
+
+    def __init__(self, workspace_dir: Path | str, backend: str = "git") -> None:
+        self.workspace_dir = Path(workspace_dir).resolve()
+        self.tempad_dir = self.workspace_dir / ".tempad"
+        self.db_path = self.tempad_dir / "tempad.db"
+        self.db = TemPadDB(self.db_path)
+        self.backend_name = backend
+        self.snapshotter: SnapshotBackend = get_backend(self.workspace_dir, backend)
+        self.db_snapshotter = DatabaseSnapshotter(self.workspace_dir)
+        self.active_run_id: str | None = None
+        self.active_branch_id: str | None = None
+        self.active_branch_name: str | None = None
+        self.active_step_num: int = 0
+        self.active_step_id: str | None = None
+
+    def init(self) -> None:
+        self.tempad_dir.mkdir(parents=True, exist_ok=True)
+        self.snapshotter.init(self.workspace_dir)
+
+    def start_run(self, name: str) -> dict[str, Any]:
+        self.init()
+        run = self.db.create_run(name=name, status="running")
+        branch = self.db.create_branch(run_id=run["id"], name="main")
+        sha0 = self.snapshotter.capture(f"{run['id']}:main:step-0")
+        step0 = self.db.create_step(
+            run_id=run["id"],
+            branch_id=branch["id"],
+            step_num=0,
+            action_type="init",
+            git_sha=sha0,
+            metadata={"name": name},
+        )
+        self.active_run_id = run["id"]
+        self.active_branch_id = branch["id"]
+        self.active_branch_name = branch["name"]
+        self.active_step_num = 0
+        self.active_step_id = step0["id"]
+        return {"run": run, "branch": branch, "step": step0}
+
+    def record_step(
+        self,
+        action_type: str = "tool",
+        metadata: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        branch_id: str | None = None,
+    ) -> dict[str, Any]:
+        rid = run_id or self.active_run_id
+        bid = branch_id or self.active_branch_id
+        if not rid or not bid:
+            raise RuntimeError("No active run/branch. Call start_run() first.")
+
+        existing = self.db.list_steps(rid, bid)
+        next_num = (existing[-1]["step_num"] + 1) if existing else 0
+        sha = self.snapshotter.capture(f"{rid}:{bid}:step-{next_num}:{action_type}")
+        step = self.db.create_step(
+            run_id=rid,
+            branch_id=bid,
+            step_num=next_num,
+            action_type=action_type,
+            git_sha=sha,
+            metadata=metadata or {},
+        )
+        self.active_run_id = rid
+        self.active_branch_id = bid
+        self.active_step_num = next_num
+        self.active_step_id = step["id"]
+        return step
+
+    def rewind(self, run_id: str, step_num: int, branch: str = "main") -> dict[str, Any]:
+        br = self.db.get_branch_by_name(run_id, branch)
+        if br is None:
+            raise ValueError(f"Branch '{branch}' not found in run '{run_id}'")
+        step = self.db.get_step_by_num(run_id, br["id"], step_num)
+        if step is None:
+            raise ValueError(f"Step {step_num} not found on branch '{branch}'")
+
+        self.snapshotter.restore(step["git_sha"])
+        self.active_run_id = run_id
+        self.active_branch_id = br["id"]
+        self.active_branch_name = br["name"]
+        self.active_step_num = step["step_num"]
+        self.active_step_id = step["id"]
+        return step
+
+    def fork(
+        self,
+        run_id: str,
+        from_step: int,
+        new_branch_name: str,
+        parent_branch: str = "main",
+    ) -> dict[str, Any]:
+        parent = self.db.get_branch_by_name(run_id, parent_branch)
+        if parent is None:
+            raise ValueError(f"Parent branch '{parent_branch}' not found in run '{run_id}'")
+
+        parent_steps = [
+            s for s in self.db.list_steps(run_id, parent["id"]) if s["step_num"] <= from_step
+        ]
+        if not parent_steps or parent_steps[-1]["step_num"] != from_step:
+            raise ValueError(f"Step {from_step} not found on branch '{parent_branch}'")
+
+        new_branch = self.db.create_branch(
+            run_id=run_id,
+            name=new_branch_name,
+            parent_branch_id=parent["id"],
+            fork_step=from_step,
+        )
+
+        # Inherit steps 0..from_step and their recorded LLM calls so prefix replays from cache
+        last_new_step: dict[str, Any] | None = None
+        for ps in parent_steps:
+            meta = json.loads(ps["metadata_json"])
+            new_step = self.db.create_step(
+                run_id=run_id,
+                branch_id=new_branch["id"],
+                step_num=ps["step_num"],
+                action_type=ps["action_type"],
+                git_sha=ps["git_sha"],
+                metadata=meta,
+            )
+            for call in self.db.list_llm_calls(ps["id"]):
+                self.db.record_llm_call(
+                    step_id=new_step["id"],
+                    provider=call["provider"],
+                    endpoint=call["endpoint"],
+                    request_hash=call["request_hash"],
+                    request_json=call["request_json"],
+                    response_json=call["response_json"],
+                    status_code=call["status_code"],
+                    latency_ms=call["latency_ms"],
+                )
+            last_new_step = new_step
+
+        assert last_new_step is not None
+        self.snapshotter.restore(last_new_step["git_sha"])
+        self.active_run_id = run_id
+        self.active_branch_id = new_branch["id"]
+        self.active_branch_name = new_branch["name"]
+        self.active_step_num = from_step
+        self.active_step_id = last_new_step["id"]
+        return {"branch": new_branch, "step": last_new_step}
+
+    def diff_steps(self, step_id_a: str, step_id_b: str) -> str:
+        sa = self.db.get_step(step_id_a)
+        sb = self.db.get_step(step_id_b)
+        if sa is None or sb is None:
+            raise ValueError("One or both step IDs were not found")
+        return self.snapshotter.diff(sa["git_sha"], sb["git_sha"])
+
+    def fork_parallel(
+        self,
+        run_id: str,
+        from_step: int,
+        variants: list[BranchVariant],
+        parent_branch: str = "main",
+        max_workers: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Fork multiple branch variants from the same checkpoint and optionally run them concurrently."""
+        forked_entries: list[tuple[BranchVariant, dict[str, Any]]] = []
+        for variant in variants:
+            forked = self.fork(
+                run_id=run_id,
+                from_step=from_step,
+                new_branch_name=variant.name,
+                parent_branch=parent_branch,
+            )
+            override_meta = {
+                "model_override": variant.model_override,
+                "system_prompt_override": variant.system_prompt_override,
+                "tool_mocks": variant.tool_mocks,
+            }
+            if any(override_meta.values()):
+                self.db.create_step(
+                    run_id=run_id,
+                    branch_id=forked["branch"]["id"],
+                    step_num=from_step + 1,
+                    action_type="variant_config",
+                    git_sha=forked["step"]["git_sha"],
+                    metadata=override_meta,
+                )
+            forked_entries.append((variant, forked))
+
+        def _exec_variant(pair: tuple[BranchVariant, dict[str, Any]]) -> dict[str, Any]:
+            var, info = pair
+            result = var.runner(info, var) if var.runner is not None else None
+            return {
+                "variant": var.name,
+                "branch": info["branch"],
+                "step": info["step"],
+                "model_override": var.model_override,
+                "result": result,
+            }
+
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(variants) or 1))) as pool:
+            return list(pool.map(_exec_variant, forked_entries))

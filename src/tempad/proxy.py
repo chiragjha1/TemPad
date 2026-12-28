@@ -1,0 +1,227 @@
+"""FastAPI local record/replay proxy for TemPad."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from tempad.db import TemPadDB
+
+
+def canonical_request_hash(endpoint: str, body: Any) -> str:
+    """Compute canonical SHA-256 hash for an endpoint + JSON request body."""
+    normalized = json.dumps(body, sort_keys=True, separators=(",", ":"))
+    payload = f"{endpoint}:{normalized}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass
+class ProxyState:
+    db: TemPadDB
+    mode: str = "RECORD"  # "RECORD" or "REPLAY"
+    default_target: str = "https://api.openai.com"
+    run_id: str | None = None
+    branch_id: str | None = None
+    step_id: str | None = None
+    hermetic: bool = False
+    mock_rules: dict[str, Any] = field(default_factory=dict)
+    replay_cursors: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    http_client: httpx.AsyncClient | None = None
+
+    def reset_cursors(self) -> None:
+        self.replay_cursors.clear()
+
+
+def _parse_bool(value: str | bool | None) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _sse_stream(text: str):
+    for line in text.splitlines(keepends=True):
+        yield line.encode("utf-8")
+
+
+def create_proxy_app(
+    db: TemPadDB,
+    mode: str | None = None,
+    default_target: str | None = None,
+    run_id: str | None = None,
+    branch_id: str | None = None,
+    step_id: str | None = None,
+    hermetic: bool | None = None,
+    mock_rules: dict[str, Any] | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> FastAPI:
+    resolved_mode = (mode or os.environ.get("TEMPAD_PROXY_MODE", "RECORD")).upper()
+    resolved_target = (
+        default_target or os.environ.get("TEMPAD_TARGET_URL", "https://api.openai.com")
+    ).rstrip("/")
+    resolved_hermetic = (
+        hermetic if hermetic is not None else _parse_bool(os.environ.get("TEMPAD_HERMETIC"))
+    )
+
+    state = ProxyState(
+        db=db,
+        mode=resolved_mode,
+        default_target=resolved_target,
+        run_id=run_id or os.environ.get("TEMPAD_RUN_ID"),
+        branch_id=branch_id or os.environ.get("TEMPAD_BRANCH_ID"),
+        step_id=step_id or os.environ.get("TEMPAD_STEP_ID"),
+        hermetic=resolved_hermetic,
+        mock_rules=dict(mock_rules or {}),
+        http_client=http_client,
+    )
+
+    app = FastAPI(title="TemPad Record/Replay Proxy")
+    app.state.tempad = state
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "mode": state.mode,
+            "hermetic": state.hermetic,
+            "run_id": state.run_id,
+            "branch_id": state.branch_id,
+            "step_id": state.step_id,
+        }
+
+    @app.post("/{full_path:path}")
+    async def proxy_post(full_path: str, request: Request) -> Response:
+        endpoint = "/" + full_path.lstrip("/")
+        raw_body = await request.body()
+        try:
+            parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception:
+            parsed_body = {"_raw": raw_body.decode("utf-8", errors="replace")}
+
+        req_hash = canonical_request_hash(endpoint, parsed_body)
+
+        # 1. Per-branch mock rule override
+        mock = state.mock_rules.get(req_hash) or state.mock_rules.get(endpoint)
+        if mock is not None:
+            status_code = 200
+            body_obj = mock
+            if isinstance(mock, dict) and "status_code" in mock and "body" in mock:
+                status_code = int(mock["status_code"])
+                body_obj = mock["body"]
+            content = body_obj if isinstance(body_obj, str) else json.dumps(body_obj)
+            return Response(
+                content=content,
+                status_code=status_code,
+                media_type="application/json",
+                headers={"X-Tempad-Cache": "MOCK", "X-Tempad-Request-Hash": req_hash},
+            )
+
+        # 2. REPLAY mode (or cache lookup first in hermetic mode)
+        if state.mode == "REPLAY" or state.hermetic:
+            matches = state.db.find_llm_calls_by_hash(
+                req_hash,
+                run_id=state.run_id,
+                branch_id=state.branch_id,
+            )
+            cursor = state.replay_cursors[req_hash]
+            if cursor < len(matches):
+                record = matches[cursor]
+                state.replay_cursors[req_hash] = cursor + 1
+                resp_text = record["response_json"]
+                if resp_text.lstrip().startswith("data:") or bool(parsed_body.get("stream")):
+                    return StreamingResponse(
+                        _sse_stream(resp_text),
+                        status_code=record["status_code"],
+                        media_type="text/event-stream",
+                        headers={"X-Tempad-Cache": "HIT", "X-Tempad-Request-Hash": req_hash},
+                    )
+                return Response(
+                    content=resp_text,
+                    status_code=record["status_code"],
+                    media_type="application/json",
+                    headers={"X-Tempad-Cache": "HIT", "X-Tempad-Request-Hash": req_hash},
+                )
+
+            if state.hermetic:
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": "tempad_hermetic_blocked",
+                        "message": f"Outbound request blocked in hermetic mode: {endpoint}",
+                        "request_hash": req_hash,
+                    },
+                    headers={"X-Tempad-Cache": "BLOCKED"},
+                )
+
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "tempad_cache_miss",
+                    "message": f"No cached response for {endpoint} (hash={req_hash}, cursor={cursor})",
+                    "request_hash": req_hash,
+                },
+                headers={"X-Tempad-Cache": "MISS"},
+            )
+
+        # 3. RECORD mode
+        target_base = request.headers.get("X-Tempad-Target", state.default_target).rstrip("/")
+        upstream_url = f"{target_base}{endpoint}"
+        headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() not in {"host", "content-length", "x-tempad-target"}
+        }
+
+        start = time.perf_counter()
+        if state.http_client is not None:
+            upstream_resp = await state.http_client.post(
+                upstream_url, content=raw_body, headers=headers
+            )
+        else:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                upstream_resp = await client.post(
+                    upstream_url, content=raw_body, headers=headers
+                )
+        latency_ms = int((time.perf_counter() - start) * 1000)
+
+        response_text = upstream_resp.text
+        content_type = upstream_resp.headers.get("content-type", "application/json")
+        if state.step_id is not None:
+            provider = "openai" if "openai" in target_base else "http"
+            state.db.record_llm_call(
+                step_id=state.step_id,
+                provider=provider,
+                endpoint=endpoint,
+                request_hash=req_hash,
+                request_json=json.dumps(parsed_body, sort_keys=True, separators=(",", ":")),
+                response_json=response_text,
+                status_code=upstream_resp.status_code,
+                latency_ms=latency_ms,
+            )
+
+        if "text/event-stream" in content_type or bool(parsed_body.get("stream")):
+            return StreamingResponse(
+                _sse_stream(response_text),
+                status_code=upstream_resp.status_code,
+                media_type="text/event-stream",
+                headers={"X-Tempad-Cache": "MISS", "X-Tempad-Request-Hash": req_hash},
+            )
+
+        return Response(
+            content=response_text,
+            status_code=upstream_resp.status_code,
+            media_type=content_type,
+            headers={"X-Tempad-Cache": "MISS", "X-Tempad-Request-Hash": req_hash},
+        )
+
+    return app

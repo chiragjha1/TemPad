@@ -1,0 +1,124 @@
+import json
+from pathlib import Path
+
+import httpx
+from fastapi.testclient import TestClient
+
+from tempad.db import TemPadDB
+from tempad.proxy import canonical_request_hash, create_proxy_app
+
+
+def test_proxy_record_and_replay_with_cursor(tmp_path: Path) -> None:
+    db = TemPadDB(tmp_path / ".tempad" / "tempad.db")
+    run = db.create_run("proxy-test")
+    branch = db.create_branch(run["id"], "main")
+    step = db.create_step(run["id"], branch["id"], 0, "llm", "sha0")
+
+    counter = {"n": 0}
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        counter["n"] += 1
+        return httpx.Response(
+            200,
+            json={"seq": counter["n"], "echo": json.loads(request.content.decode("utf-8"))},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+
+    rec_app = create_proxy_app(
+        db=db,
+        mode="RECORD",
+        default_target="https://upstream.local",
+        run_id=run["id"],
+        branch_id=branch["id"],
+        step_id=step["id"],
+        http_client=mock_client,
+    )
+    with TestClient(rec_app) as client:
+        r1 = client.post("/v1/chat/completions", json={"b": 2, "a": 1})
+        r2 = client.post("/v1/chat/completions", json={"a": 1, "b": 2})
+
+    assert r1.status_code == 200 and r1.json()["seq"] == 1
+    assert r2.status_code == 200 and r2.json()["seq"] == 2
+    assert r1.headers["X-Tempad-Cache"] == "MISS"
+
+    expected_hash = canonical_request_hash("/v1/chat/completions", {"a": 1, "b": 2})
+    assert len(db.find_llm_calls_by_hash(expected_hash, run["id"], branch["id"])) == 2
+
+    rep_app = create_proxy_app(
+        db=db,
+        mode="REPLAY",
+        run_id=run["id"],
+        branch_id=branch["id"],
+        step_id=step["id"],
+    )
+    with TestClient(rep_app) as client:
+        p1 = client.post("/v1/chat/completions", json={"a": 1, "b": 2})
+        p2 = client.post("/v1/chat/completions", json={"b": 2, "a": 1})
+        p3 = client.post("/v1/chat/completions", json={"a": 1, "b": 2})
+        miss = client.post("/v1/chat/completions", json={"different": True})
+
+    assert p1.status_code == 200 and p1.json()["seq"] == 1
+    assert p1.headers["X-Tempad-Cache"] == "HIT"
+    assert p2.status_code == 200 and p2.json()["seq"] == 2
+    assert p2.headers["X-Tempad-Cache"] == "HIT"
+    assert p3.status_code == 404 and p3.json()["error"] == "tempad_cache_miss"
+    assert miss.status_code == 404 and miss.headers["X-Tempad-Cache"] == "MISS"
+
+
+def test_proxy_hermetic_mock_and_sse(tmp_path: Path) -> None:
+    db = TemPadDB(tmp_path / ".tempad" / "tempad.db")
+    run = db.create_run("hermetic-test")
+    branch = db.create_branch(run["id"], "main")
+    step = db.create_step(run["id"], branch["id"], 0, "llm", "sha0")
+
+    def sse_handler(request: httpx.Request) -> httpx.Response:
+        sse_body = 'data: {"delta":"hi"}\n\ndata: [DONE]\n\n'
+        return httpx.Response(
+            200,
+            content=sse_body.encode("utf-8"),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(sse_handler))
+
+    rec_app = create_proxy_app(
+        db=db,
+        mode="RECORD",
+        default_target="https://upstream.local",
+        run_id=run["id"],
+        branch_id=branch["id"],
+        step_id=step["id"],
+        http_client=mock_client,
+    )
+    with TestClient(rec_app) as client:
+        r = client.post("/v1/chat/completions", json={"stream": True, "prompt": "hi"})
+    assert r.status_code == 200
+    assert "text/event-stream" in r.headers["content-type"]
+    assert 'data: {"delta":"hi"}' in r.text
+
+    hermetic_app = create_proxy_app(
+        db=db,
+        mode="REPLAY",
+        run_id=run["id"],
+        branch_id=branch["id"],
+        step_id=step["id"],
+        hermetic=True,
+        mock_rules={"/v1/mocked": {"status_code": 201, "body": {"mocked": True}}},
+    )
+    with TestClient(hermetic_app) as client:
+        hit = client.post("/v1/chat/completions", json={"stream": True, "prompt": "hi"})
+        blocked = client.post("/v1/chat/completions", json={"uncached": True})
+        mocked = client.post("/v1/mocked", json={})
+
+    assert hit.status_code == 200
+    assert hit.headers["X-Tempad-Cache"] == "HIT"
+    assert "text/event-stream" in hit.headers["content-type"]
+    assert 'data: [DONE]' in hit.text
+
+    assert blocked.status_code == 403
+    assert blocked.json()["error"] == "tempad_hermetic_blocked"
+
+    assert mocked.status_code == 201
+    assert mocked.headers["X-Tempad-Cache"] == "MOCK"
+    assert mocked.json() == {"mocked": True}
