@@ -65,7 +65,9 @@ def create_proxy_app(
     mock_rules: dict[str, Any] | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
-    resolved_mode = (mode or os.environ.get("TEMPAD_PROXY_MODE", "RECORD")).upper()
+    resolved_mode = (
+        mode or os.environ.get("TEMPAD_MODE") or os.environ.get("TEMPAD_PROXY_MODE", "RECORD")
+    ).upper()
     resolved_target = (
         default_target or os.environ.get("TEMPAD_TARGET_URL", "https://api.openai.com")
     ).rstrip("/")

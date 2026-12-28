@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import threading
 from typing import Any, Callable
 
 from tempad.backends import DatabaseSnapshotter, SnapshotBackend, get_backend
@@ -26,14 +27,27 @@ class BranchVariant:
 class TemPadEngine:
     """Coordinates SQLite state store and pluggable snapshot backends."""
 
-    def __init__(self, workspace_dir: Path | str, backend: str = "git") -> None:
+    def __init__(self, workspace_dir: Path | str, backend: str | None = None) -> None:
         self.workspace_dir = Path(workspace_dir).resolve()
         self.tempad_dir = self.workspace_dir / ".tempad"
+        self.config_path = self.tempad_dir / "config.json"
         self.db_path = self.tempad_dir / "tempad.db"
         self.db = TemPadDB(self.db_path)
+
+        if backend is None:
+            if self.config_path.exists():
+                try:
+                    cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+                    backend = str(cfg.get("backend", "git"))
+                except Exception:
+                    backend = "git"
+            else:
+                backend = "git"
+
         self.backend_name = backend
         self.snapshotter: SnapshotBackend = get_backend(self.workspace_dir, backend)
         self.db_snapshotter = DatabaseSnapshotter(self.workspace_dir)
+        self._lock = threading.Lock()
         self.active_run_id: str | None = None
         self.active_branch_id: str | None = None
         self.active_branch_name: str | None = None
@@ -43,12 +57,17 @@ class TemPadEngine:
     def init(self) -> None:
         self.tempad_dir.mkdir(parents=True, exist_ok=True)
         self.snapshotter.init(self.workspace_dir)
+        self.config_path.write_text(
+            json.dumps({"backend": self.backend_name}, indent=2),
+            encoding="utf-8",
+        )
 
     def start_run(self, name: str) -> dict[str, Any]:
         self.init()
         run = self.db.create_run(name=name, status="running")
         branch = self.db.create_branch(run_id=run["id"], name="main")
         sha0 = self.snapshotter.capture(f"{run['id']}:main:step-0")
+        self.db_snapshotter.capture(sha0)
         step0 = self.db.create_step(
             run_id=run["id"],
             branch_id=branch["id"],
@@ -79,6 +98,7 @@ class TemPadEngine:
         existing = self.db.list_steps(rid, bid)
         next_num = (existing[-1]["step_num"] + 1) if existing else 0
         sha = self.snapshotter.capture(f"{rid}:{bid}:step-{next_num}:{action_type}")
+        self.db_snapshotter.capture(sha)
         step = self.db.create_step(
             run_id=rid,
             branch_id=bid,
@@ -102,6 +122,7 @@ class TemPadEngine:
             raise ValueError(f"Step {step_num} not found on branch '{branch}'")
 
         self.snapshotter.restore(step["git_sha"])
+        self.db_snapshotter.restore(step["git_sha"])
         self.active_run_id = run_id
         self.active_branch_id = br["id"]
         self.active_branch_name = br["name"]
@@ -160,6 +181,7 @@ class TemPadEngine:
 
         assert last_new_step is not None
         self.snapshotter.restore(last_new_step["git_sha"])
+        self.db_snapshotter.restore(last_new_step["git_sha"])
         self.active_run_id = run_id
         self.active_branch_id = new_branch["id"]
         self.active_branch_name = new_branch["name"]
@@ -209,7 +231,12 @@ class TemPadEngine:
 
         def _exec_variant(pair: tuple[BranchVariant, dict[str, Any]]) -> dict[str, Any]:
             var, info = pair
-            result = var.runner(info, var) if var.runner is not None else None
+            result = None
+            if var.runner is not None:
+                with self._lock:
+                    self.snapshotter.restore(info["step"]["git_sha"])
+                    self.db_snapshotter.restore(info["step"]["git_sha"])
+                    result = var.runner(info, var)
             return {
                 "variant": var.name,
                 "branch": info["branch"],

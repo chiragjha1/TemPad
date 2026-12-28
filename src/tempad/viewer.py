@@ -48,7 +48,7 @@ VIEWER_HTML = """<!doctype html>
       for (const run of data.runs) {
         const div = document.createElement('div');
         div.className = 'card';
-        div.innerHTML = `<div><strong>${run.name}</strong></div><div class="badge">${run.id} · ${run.status}</div>`;
+        div.innerHTML = `<div><strong>${run.name}</strong></div><div class="badge">${run.id} &middot; ${run.status}</div>`;
         div.onclick = () => loadRun(run.id);
         sidebar.appendChild(div);
       }
@@ -58,18 +58,43 @@ VIEWER_HTML = """<!doctype html>
       const res = await fetch(`/api/runs/${runId}`);
       const data = await res.json();
       const detail = document.getElementById('detail');
-      let html = `<h2>${data.run.name} <span class="badge">${data.run.id}</span></h2>`;
       for (const br of data.branches) {
-        html += `<h3>Branch: ${br.name}</h3>`;
+        const h3 = document.createElement('h3');
+        h3.textContent = `Branch: ${br.name}`;
+        detail.appendChild(h3);
+        let prevStep = null;
         for (const st of br.steps) {
-          html += `<div class="card"><strong>Step ${st.step_num}: ${st.action_type}</strong> <span class="badge">${st.git_sha.slice(0,10)}</span>`;
+          const card = document.createElement('div');
+          card.className = 'card';
+          const title = document.createElement('div');
+          title.innerHTML = `<strong>Step ${st.step_num}: ${st.action_type}</strong> <span class="badge">${st.git_sha.slice(0,10)}</span>`;
+          card.appendChild(title);
           if (st.llm_calls.length) {
-            html += `<pre>${JSON.stringify(st.llm_calls, null, 2)}</pre>`;
+            const pre = document.createElement('pre');
+            pre.textContent = JSON.stringify(st.llm_calls, null, 2);
+            card.appendChild(pre);
           }
-          html += `</div>`;
+          if (st.step_num > 0 && prevStep) {
+            const fromId = prevStep.id;
+            const toId = st.id;
+            card.onclick = async () => {
+              let diffPre = card.querySelector('pre.diff-block');
+              if (diffPre) {
+                diffPre.remove();
+                return;
+              }
+              const dres = await fetch(`/api/diff/${fromId}/${toId}`);
+              const ddata = await dres.json();
+              diffPre = document.createElement('pre');
+              diffPre.className = 'diff-block';
+              diffPre.textContent = ddata.diff || '(no file changes)';
+              card.appendChild(diffPre);
+            };
+          }
+          detail.appendChild(card);
+          prevStep = st;
         }
       }
-      detail.innerHTML = html;
     }
     loadRuns();
   </script>

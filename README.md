@@ -90,7 +90,7 @@ tempad export --run <run_id> --out failure.tempad
 ```python
 from tempad.sdk import TemPadSession
 
-with TemPadSession(workspace=".", run_name="refactor-agent") as session:
+with TemPadSession(workspace_dir=".", name="refactor-agent") as session:
     session.step("edit_file", metadata={"file": "app.py"})
     session.step("run_tests", metadata={"exit_code": 1})
 
@@ -105,9 +105,10 @@ import asyncio
 from tempad.sdk import AsyncTemPadEnv
 
 async def main():
-    env = AsyncTemPadEnv(workspace=".", run_id="run_123")
-    branches = await env.fork_many(from_step=2, n=4)
-    env.export_jsonl("trajectories.jsonl")
+    env = AsyncTemPadEnv(workspace_dir=".", name="rl-env")
+    await env.start()
+    branches = await env.fork_many(n=4, from_step=0)
+    await env.export_trajectory_jsonl("trajectories.jsonl")
 
 asyncio.run(main())
 ```
@@ -125,17 +126,17 @@ asyncio.run(main())
 
 ```text
 src/tempad/
-├── db.py          # SQLite schema & CRUD (runs, branches, steps, llm_calls)
-├── snapshot.py    # Snapshotter interface & auto-detection
-├── backends/      # shadow_git.py, cow.py (Btrfs/APFS), db_snapshot.py
-├── proxy.py       # FastAPI proxy (SHA-256 hashing, SSE streaming, hermetic 403, mocks)
-├── engine.py      # run, rewind, fork, parallel branching
-├── diff.py        # Behavioral and file diffing
-├── bundle.py      # .tempad zip export/import
-├── sdk.py         # TemPadSession & AsyncTemPadEnv
-├── ci.py          # Offline CI regression runner
-├── viewer.py      # Local FastAPI + HTML/JS timeline viewer
-└── cli.py         # Click CLI
+|-- db.py          # SQLite schema & CRUD (runs, branches, steps, llm_calls)
+|-- snapshot.py    # Snapshotter interface & auto-detection
+|-- backends/      # shadow_git.py, cow.py (Btrfs/APFS), db_snapshot.py
+|-- proxy.py       # FastAPI proxy (SHA-256 hashing, SSE streaming, hermetic 403, mocks)
+|-- engine.py      # run, rewind, fork, parallel branching
+|-- diff.py        # Behavioral and file diffing
+|-- bundle.py      # .tempad zip export/import
+|-- sdk.py         # TemPadSession & AsyncTemPadEnv
+|-- ci.py          # Offline CI regression runner
+|-- viewer.py      # Local FastAPI + HTML/JS timeline viewer
+`-- cli.py         # Click CLI
 ```
 
 ## Development

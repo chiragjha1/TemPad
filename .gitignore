@@ -1,10 +1,11 @@
-.tempad/
 __pycache__/
-*.py[cod]
+*.pyc
 .pytest_cache/
+.tempad/
 *.egg-info/
 dist/
 build/
 .venv/
-venv/
+audit.txt
+BUILD_CHECKLIST.md
 *.tempad

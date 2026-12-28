@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Stateful time-travel and branching engine for AI agents"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "Apache-2.0" }
+license = { text = "MIT" }
 dependencies = [
     "click>=8.1",
     "fastapi>=0.110",
