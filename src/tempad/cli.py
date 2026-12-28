@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
@@ -14,8 +15,10 @@ import uvicorn
 
 from tempad.bundle import export_bundle, import_bundle as _import_bundle
 from tempad.ci import run_bundle_tests
+from tempad.demo import run_demo
 from tempad.diff import diff_branches, format_branch_diff
 from tempad.engine import TemPadEngine
+from tempad.mcp_server import serve_stdio
 from tempad.proxy import create_proxy_app
 from tempad.viewer import create_viewer_app
 
@@ -71,14 +74,38 @@ def init_cmd(workspace_dir: str, backend: str) -> None:
     type=click.Choice(["RECORD", "REPLAY"], case_sensitive=False),
     help="Proxy mode.",
 )
+@click.option(
+    "--auto-checkpoint/--no-auto-checkpoint",
+    default=True,
+    show_default=True,
+    help="Create a new snapshot step on every proxied LLM request.",
+)
 @click.argument("command", nargs=-1, required=True)
-def run_cmd(name: str, port: int, mode: str, command: tuple[str, ...]) -> None:
+def run_cmd(
+    name: str, port: int, mode: str, auto_checkpoint: bool, command: tuple[str, ...]
+) -> None:
     """Execute a command under the local TemPad proxy and snapshot monitor."""
-    engine = TemPadEngine(Path.cwd())
+    ws = Path.cwd()
+    newly_initialized = not (ws / ".tempad" / "config.json").exists()
+    engine = TemPadEngine(ws)
     started = engine.start_run(name)
+    if newly_initialized:
+        click.echo(f"[tempad] Auto-initialized .tempad/ ({engine.snapshotter.name})")
     run_id = started["run"]["id"]
     branch_id = started["branch"]["id"]
     step_id = started["step"]["id"]
+
+    cp_lock = threading.Lock()
+
+    def _on_request_complete(endpoint: str, meta: dict[str, object]) -> str:
+        with cp_lock:
+            step = engine.record_step(
+                action_type="llm_call",
+                metadata=dict(meta),
+                run_id=run_id,
+                branch_id=branch_id,
+            )
+            return step["id"]
 
     app = create_proxy_app(
         db=engine.db,
@@ -86,6 +113,7 @@ def run_cmd(name: str, port: int, mode: str, command: tuple[str, ...]) -> None:
         run_id=run_id,
         branch_id=branch_id,
         step_id=step_id,
+        on_request_complete=_on_request_complete if auto_checkpoint else None,
     )
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
@@ -122,7 +150,8 @@ def run_cmd(name: str, port: int, mode: str, command: tuple[str, ...]) -> None:
 
 @main.command("log")
 @click.option("--run", "run_id", default=None, help="Run ID to inspect (defaults to latest).")
-def log_cmd(run_id: str | None) -> None:
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
+def log_cmd(run_id: str | None, as_json: bool) -> None:
     """Display step tree and branches for a run."""
     engine = TemPadEngine(Path.cwd())
     rid = run_id or _latest_run_id(engine)
@@ -130,11 +159,20 @@ def log_cmd(run_id: str | None) -> None:
     if run is None:
         raise click.ClickException(f"Run '{rid}' not found.")
 
-    click.echo(f"Run: {run['id']} ({run['name']}) [{run['status']}]")
+    branches_data = []
     for br in engine.db.list_branches(rid):
+        steps = engine.db.list_steps(rid, br["id"])
+        branches_data.append({**br, "steps": steps})
+
+    if as_json:
+        click.echo(json.dumps({"run": run, "branches": branches_data}))
+        return
+
+    click.echo(f"Run: {run['id']} ({run['name']}) [{run['status']}]")
+    for br in branches_data:
         fork_info = f" (forked at step {br['fork_step']})" if br["fork_step"] is not None else ""
         click.echo(f"  Branch: {br['name']} [{br['id']}]{fork_info}")
-        for st in engine.db.list_steps(rid, br["id"]):
+        for st in br["steps"]:
             click.echo(
                 f"    step {st['step_num']}: {st['id']} ({st['action_type']}) sha={st['git_sha'][:10]}"
             )
@@ -143,13 +181,17 @@ def log_cmd(run_id: str | None) -> None:
 @main.command("diff")
 @click.argument("step_a")
 @click.argument("step_b")
-def diff_cmd(step_a: str, step_b: str) -> None:
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
+def diff_cmd(step_a: str, step_b: str, as_json: bool) -> None:
     """Show unified git diff between two step IDs."""
     engine = TemPadEngine(Path.cwd())
     try:
         output = engine.diff_steps(step_a, step_b)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps({"step_a": step_a, "step_b": step_b, "diff": output}))
+        return
     click.echo(output, nl=False)
 
 
@@ -157,7 +199,8 @@ def diff_cmd(step_a: str, step_b: str) -> None:
 @click.argument("branch_a")
 @click.argument("branch_b")
 @click.option("--run", "run_id", default=None, help="Run ID (defaults to latest).")
-def branch_diff_cmd(branch_a: str, branch_b: str, run_id: str | None) -> None:
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
+def branch_diff_cmd(branch_a: str, branch_b: str, run_id: str | None, as_json: bool) -> None:
     """Show behavioral diff (steps, actions, tokens, latency, files) between two branches."""
     engine = TemPadEngine(Path.cwd())
     rid = run_id or _latest_run_id(engine)
@@ -165,6 +208,9 @@ def branch_diff_cmd(branch_a: str, branch_b: str, run_id: str | None) -> None:
         report = diff_branches(engine, rid, branch_a, branch_b)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps(report))
+        return
     click.echo(format_branch_diff(report), nl=False)
 
 
@@ -172,7 +218,8 @@ def branch_diff_cmd(branch_a: str, branch_b: str, run_id: str | None) -> None:
 @click.option("--step", "step_num", required=True, type=int, help="Target step number.")
 @click.option("--branch", default="main", show_default=True, help="Branch name.")
 @click.option("--run", "run_id", default=None, help="Run ID (defaults to latest).")
-def rewind_cmd(step_num: int, branch: str, run_id: str | None) -> None:
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
+def rewind_cmd(step_num: int, branch: str, run_id: str | None, as_json: bool) -> None:
     """Restore workspace to the snapshot captured at a given step."""
     engine = TemPadEngine(Path.cwd())
     rid = run_id or _latest_run_id(engine)
@@ -180,6 +227,9 @@ def rewind_cmd(step_num: int, branch: str, run_id: str | None) -> None:
         step = engine.rewind(rid, step_num, branch=branch)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps({"run_id": rid, "branch": branch, "step": step}))
+        return
     click.echo(f"Rewound {rid} ({branch}) to step {step['step_num']} sha={step['git_sha'][:10]}")
 
 
@@ -188,7 +238,14 @@ def rewind_cmd(step_num: int, branch: str, run_id: str | None) -> None:
 @click.option("--name", "new_branch_name", required=True, help="Name for the new branch.")
 @click.option("--parent", "parent_branch", default="main", show_default=True, help="Parent branch.")
 @click.option("--run", "run_id", default=None, help="Run ID (defaults to latest).")
-def fork_cmd(from_step: int, new_branch_name: str, parent_branch: str, run_id: str | None) -> None:
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
+def fork_cmd(
+    from_step: int,
+    new_branch_name: str,
+    parent_branch: str,
+    run_id: str | None,
+    as_json: bool,
+) -> None:
     """Fork a new branch from a historical step."""
     engine = TemPadEngine(Path.cwd())
     rid = run_id or _latest_run_id(engine)
@@ -201,6 +258,9 @@ def fork_cmd(from_step: int, new_branch_name: str, parent_branch: str, run_id: s
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(json.dumps({"run_id": rid, "from_step": from_step, **forked}))
+        return
     click.echo(
         f"Forked branch '{forked['branch']['name']}' ({forked['branch']['id']}) from step {from_step}"
     )
@@ -239,13 +299,21 @@ def import_cmd(bundle_path: str, target_dir: str) -> None:
     help="Relative path expected to exist after offline replay.",
 )
 @click.option("--max-steps", default=None, type=int, help="Maximum allowed step count.")
-def test_cmd(bundle_path: str, assert_files: tuple[str, ...], max_steps: int | None) -> None:
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
+def test_cmd(
+    bundle_path: str, assert_files: tuple[str, ...], max_steps: int | None, as_json: bool
+) -> None:
     """Replay a .tempad bundle offline in CI and assert invariants."""
     result = run_bundle_tests(
         bundle_path,
         assert_files=list(assert_files),
         max_steps=max_steps,
     )
+    if as_json:
+        click.echo(json.dumps(result))
+        if not result["ok"]:
+            raise SystemExit(1)
+        return
     if result["ok"]:
         click.echo(
             f"PASS run={result['run_id']} branch={result['branch']} steps={result['step_count']}"
@@ -256,6 +324,14 @@ def test_cmd(bundle_path: str, assert_files: tuple[str, ...], max_steps: int | N
     raise SystemExit(1)
 
 
+@main.command("demo")
+def demo_cmd() -> None:
+    """Run a self-contained demo (fail, rewind, fork, diff, export)."""
+    res = run_demo()
+    click.echo(res["formatted_diff"], nl=False)
+    click.echo(f"Exported bundle: {res['bundle_path']}")
+
+
 @main.command("ui")
 @click.option("--host", default="127.0.0.1", show_default=True, help="Bind host.")
 @click.option("--port", default=8788, show_default=True, type=int, help="Bind port.")
@@ -264,6 +340,13 @@ def ui_cmd(host: str, port: int) -> None:
     app = create_viewer_app(Path.cwd())
     click.echo(f"TemPad UI running at http://{host}:{port}")
     uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
+@main.command("mcp")
+@click.option("--dir", "workspace_dir", default=".", show_default=True, help="Workspace directory.")
+def mcp_cmd(workspace_dir: str) -> None:
+    """Start the zero-dependency stdio MCP server for AI agents."""
+    serve_stdio(Path(workspace_dir))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import os
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -36,6 +36,7 @@ class ProxyState:
     mock_rules: dict[str, Any] = field(default_factory=dict)
     replay_cursors: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     http_client: httpx.AsyncClient | None = None
+    on_request_complete: Callable[[str, dict[str, Any]], str | None] | None = None
 
     def reset_cursors(self) -> None:
         self.replay_cursors.clear()
@@ -64,6 +65,7 @@ def create_proxy_app(
     hermetic: bool | None = None,
     mock_rules: dict[str, Any] | None = None,
     http_client: httpx.AsyncClient | None = None,
+    on_request_complete: Callable[[str, dict[str, Any]], str | None] | None = None,
 ) -> FastAPI:
     resolved_mode = (
         mode or os.environ.get("TEMPAD_MODE") or os.environ.get("TEMPAD_PROXY_MODE", "RECORD")
@@ -85,6 +87,7 @@ def create_proxy_app(
         hermetic=resolved_hermetic,
         mock_rules=dict(mock_rules or {}),
         http_client=http_client,
+        on_request_complete=on_request_complete,
     )
 
     app = FastAPI(title="TemPad Record/Replay Proxy")
@@ -198,6 +201,17 @@ def create_proxy_app(
 
         response_text = upstream_resp.text
         content_type = upstream_resp.headers.get("content-type", "application/json")
+        if state.on_request_complete is not None:
+            new_step_id = state.on_request_complete(
+                endpoint,
+                {
+                    "endpoint": endpoint,
+                    "status_code": upstream_resp.status_code,
+                    "request_hash": req_hash,
+                },
+            )
+            if new_step_id is not None:
+                state.step_id = new_step_id
         if state.step_id is not None:
             provider = "openai" if "openai" in target_base else "http"
             state.db.record_llm_call(

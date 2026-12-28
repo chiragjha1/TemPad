@@ -1,3 +1,4 @@
+import json
 import sys
 from pathlib import Path
 
@@ -36,15 +37,7 @@ def test_cli_workflow(tmp_path: Path, monkeypatch) -> None:
     # Extract run_id from "Run: <run_id> ..."
     run_id = res_log.output.splitlines()[0].split()[1]
 
-    res_rewind = runner.invoke(main, ["rewind", "--step", "0", "--branch", "main"])
-    assert res_rewind.exit_code == 0
-    assert not (tmp_path / "out.txt").exists()
-
-    res_fork = runner.invoke(main, ["fork", "--from-step", "0", "--name", "branch-b"])
-    assert res_fork.exit_code == 0
-    assert "branch-b" in res_fork.output
-
-    bundle_file = tmp_path / "out.tempad"
+    bundle_file = tmp_path.parent / f"{tmp_path.name}_out.tempad"
     res_export = runner.invoke(main, ["export", "--run", run_id, "--out", str(bundle_file)])
     assert res_export.exit_code == 0
     assert bundle_file.exists()
@@ -54,3 +47,45 @@ def test_cli_workflow(tmp_path: Path, monkeypatch) -> None:
     assert res_import.exit_code == 0
     assert (import_dir / ".tempad" / "tempad.db").exists()
     assert (import_dir / ".tempad" / "shadow.git").exists()
+
+    res_rewind = runner.invoke(main, ["rewind", "--step", "0", "--branch", "main"])
+    assert res_rewind.exit_code == 0
+    assert not (tmp_path / "out.txt").exists()
+
+    res_fork = runner.invoke(main, ["fork", "--from-step", "0", "--name", "branch-b"])
+    assert res_fork.exit_code == 0
+    assert "branch-b" in res_fork.output
+
+    # --json flags
+    j_log = json.loads(runner.invoke(main, ["log", "--json"]).output)
+    assert j_log["run"]["id"] == run_id
+    assert len(j_log["branches"]) >= 2
+
+    j_rewind = json.loads(
+        runner.invoke(main, ["rewind", "--step", "0", "--branch", "main", "--json"]).output
+    )
+    assert j_rewind["step"]["step_num"] == 0
+
+    j_fork = json.loads(
+        runner.invoke(main, ["fork", "--from-step", "0", "--name", "branch-c", "--json"]).output
+    )
+    assert j_fork["branch"]["name"] == "branch-c"
+
+    res_test = runner.invoke(main, ["test", str(bundle_file), "--max-steps", "10", "--json"])
+    assert res_test.exit_code == 0, f"exit={res_test.exit_code} out={res_test.output!r} exc={res_test.exception!r}"
+    j_test = json.loads(res_test.output)
+    assert j_test["ok"] is True
+
+    # Actionable errors
+    bad_br = runner.invoke(main, ["rewind", "--step", "0", "--branch", "missing"])
+    assert bad_br.exit_code != 0
+    assert "Available branches:" in bad_br.output
+
+    bad_st = runner.invoke(main, ["rewind", "--step", "99", "--branch", "main"])
+    assert bad_st.exit_code != 0
+    assert "Valid steps:" in bad_st.output
+
+    # Built-in demo command
+    res_demo = runner.invoke(main, ["demo"])
+    assert res_demo.exit_code == 0
+    assert "Branch Diff: main vs fix-jwt" in res_demo.output

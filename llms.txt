@@ -1,0 +1,76 @@
+# TemPad
+
+> Stateful time-travel and branching engine for AI agents. Local record/replay proxy + pluggable filesystem/DB snapshots + MCP server + offline CI bundles.
+
+## Install
+
+```bash
+pip install -e .
+```
+
+Requires Python 3.11+ and Git.
+
+## Quickstart
+
+```bash
+tempad demo
+tempad init --backend auto
+tempad run --name my-task -- python agent.py
+tempad log --json
+tempad rewind --step 1 --branch main --json
+tempad fork --from-step 1 --name fix-a --json
+tempad branch-diff main fix-a --json
+tempad export --run <run_id> --out run.tempad
+tempad test run.tempad --assert-file out.txt --max-steps 10 --json
+tempad ui
+```
+
+## CLI Commands
+
+- `tempad init [--dir <path>] [--backend auto|cow|git]`
+- `tempad run --name <name> [--port 8787] [--mode RECORD|REPLAY] [--auto-checkpoint|--no-auto-checkpoint] -- <cmd>`
+- `tempad log [--run <id>] [--json]`
+- `tempad diff <step_a> <step_b> [--json]`
+- `tempad branch-diff <branch_a> <branch_b> [--run <id>] [--json]`
+- `tempad rewind --step <n> [--branch main] [--run <id>] [--json]`
+- `tempad fork --from-step <n> --name <branch> [--parent main] [--run <id>] [--json]`
+- `tempad export --run <id> --out <file.tempad>`
+- `tempad import <file.tempad> --dir <target>`
+- `tempad test <file.tempad> [--assert-file <path>] [--max-steps <n>] [--json]`
+- `tempad demo`
+- `tempad ui [--host 127.0.0.1] [--port 8788]`
+- `tempad mcp [--dir .]`
+
+## MCP Server (stdio JSON-RPC 2.0)
+
+```json
+{
+  "mcpServers": {
+    "tempad": {
+      "command": "tempad",
+      "args": ["mcp", "--dir", "."]
+    }
+  }
+}
+```
+
+Tools:
+- `tempad_checkpoint(action_type, metadata, run_name?)`
+- `tempad_rewind(step_num, branch?, run_id?)`
+- `tempad_fork(from_step, new_branch_name, parent_branch?, run_id?)`
+- `tempad_diff(step_a, step_b)`
+- `tempad_log(run_id?)`
+
+## Python SDK
+
+- `TemPadSession(workspace_dir=".", name="session")`: `.step(action_type, metadata)`, `.rewind(step_num, branch)`, `.fork(from_step, new_branch_name, parent_branch)`
+- `AsyncTemPadEnv(workspace_dir=".", name="rl-env", reward_fn=None)`: `await start()`, `await reset(step_id)`, `await step(action)`, `await fork_many(n, from_step, prefix)`, `await get_trajectory(branch_id)`, `await export_trajectory_jsonl(output_path, branch_id)`
+- `TemPadEngine(workspace_dir, backend=None)`: `init()`, `start_run(name)`, `record_step(...)`, `rewind(...)`, `fork(...)`, `fork_parallel(...)`, `diff_steps(...)`
+
+## Environment Variables
+
+- `TEMPAD_PROXY_URL` (default `http://127.0.0.1:8787`)
+- `TEMPAD_MODE` / `TEMPAD_PROXY_MODE` (`RECORD` or `REPLAY`)
+- `TEMPAD_HERMETIC` (`1` blocks uncached outbound requests with HTTP `403`)
+- `TEMPAD_TARGET_URL` (default `https://api.openai.com`)
+- `TEMPAD_PG_URI` (optional Postgres URI for `pg_dump`/`psql` snapshots)

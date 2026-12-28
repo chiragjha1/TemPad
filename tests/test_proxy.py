@@ -122,3 +122,40 @@ def test_proxy_hermetic_mock_and_sse(tmp_path: Path) -> None:
     assert mocked.status_code == 201
     assert mocked.headers["X-Tempad-Cache"] == "MOCK"
     assert mocked.json() == {"mocked": True}
+
+
+def test_proxy_auto_checkpoint_callback(tmp_path: Path) -> None:
+    db = TemPadDB(tmp_path / ".tempad" / "tempad.db")
+    run = db.create_run("auto-cp")
+    branch = db.create_branch(run["id"], "main")
+    step0 = db.create_step(run["id"], branch["id"], 0, "init", "sha0")
+
+    counter = {"n": 0}
+
+    def on_complete(endpoint: str, meta: dict) -> str:
+        counter["n"] += 1
+        st = db.create_step(run["id"], branch["id"], counter["n"], "llm_call", f"sha{counter['n']}", meta)
+        return st["id"]
+
+    def mock_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+    app = create_proxy_app(
+        db=db,
+        mode="RECORD",
+        default_target="https://upstream.local",
+        run_id=run["id"],
+        branch_id=branch["id"],
+        step_id=step0["id"],
+        http_client=mock_client,
+        on_request_complete=on_complete,
+    )
+    with TestClient(app) as client:
+        client.post("/v1/chat/completions", json={"n": 1})
+        client.post("/v1/chat/completions", json={"n": 2})
+
+    steps = db.list_steps(run["id"], branch["id"])
+    assert len(steps) == 3
+    assert len(db.list_llm_calls(steps[1]["id"])) == 1
+    assert len(db.list_llm_calls(steps[2]["id"])) == 1

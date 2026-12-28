@@ -45,27 +45,49 @@ tempad --help
 Run this inside a project or scratch directory (not inside the TemPad repo itself):
 
 ```bash
-# 1. Initialize .tempad/ (auto-detects CoW or Shadow-Git)
+# 1. Try the self-contained demo
+tempad demo
+
+# 2. Initialize .tempad/ (auto-detects CoW or Shadow-Git)
 tempad init
 
-# 2. Run an agent under the local proxy and snapshotter
+# 3. Run an agent under the local proxy and snapshotter (auto-checkpoints every LLM call)
 tempad run --name build-feature -- python my_agent.py
 
-# 3. View the step timeline and branches
+# 4. View the step timeline and branches (add --json for machine-readable output)
 tempad log
 
-# 4. Rewind workspace and state back to step 2
+# 5. Rewind workspace and state back to step 2
 tempad rewind --step 2
 
-# 5. Fork a branch from step 2 (steps 0-2 replay from cache; step 3+ runs live)
+# 6. Fork a branch from step 2 (steps 0-2 replay from cache; step 3+ runs live)
 tempad fork --from-step 2 --name fix-prompt
 
-# 6. Diff two branches (tool calls, token usage, and file changes)
+# 7. Diff two branches (tool calls, token usage, and file changes)
 tempad branch-diff main fix-prompt
 
-# 7. Export an offline bundle for teammates or CI
+# 8. Export an offline bundle for teammates or CI
 tempad export --run <run_id> --out failure.tempad
 ```
+
+## Agent Mode (`--json` and MCP)
+
+Use `--json` on `log`, `diff`, `branch-diff`, `rewind`, `fork`, and `test` for clean machine-readable JSON output.
+
+To expose TemPad as a zero-dependency stdio MCP server for Cursor, Claude Code, or Antigravity:
+
+```json
+{
+  "mcpServers": {
+    "tempad": {
+      "command": "tempad",
+      "args": ["mcp", "--dir", "."]
+    }
+  }
+}
+```
+
+Available MCP tools: `tempad_checkpoint`, `tempad_rewind`, `tempad_fork`, `tempad_diff`, `tempad_log`.
 
 ## CLI
 

@@ -116,10 +116,16 @@ class TemPadEngine:
     def rewind(self, run_id: str, step_num: int, branch: str = "main") -> dict[str, Any]:
         br = self.db.get_branch_by_name(run_id, branch)
         if br is None:
-            raise ValueError(f"Branch '{branch}' not found in run '{run_id}'")
+            available = ", ".join(b["name"] for b in self.db.list_branches(run_id)) or "none"
+            raise ValueError(
+                f"Branch '{branch}' not found in run '{run_id}'. Available branches: {available}"
+            )
         step = self.db.get_step_by_num(run_id, br["id"], step_num)
         if step is None:
-            raise ValueError(f"Step {step_num} not found on branch '{branch}'")
+            valid = ", ".join(str(s["step_num"]) for s in self.db.list_steps(run_id, br["id"])) or "none"
+            raise ValueError(
+                f"Step {step_num} not found on branch '{branch}'. Valid steps: {valid}"
+            )
 
         self.snapshotter.restore(step["git_sha"])
         self.db_snapshotter.restore(step["git_sha"])
@@ -139,13 +145,18 @@ class TemPadEngine:
     ) -> dict[str, Any]:
         parent = self.db.get_branch_by_name(run_id, parent_branch)
         if parent is None:
-            raise ValueError(f"Parent branch '{parent_branch}' not found in run '{run_id}'")
+            available = ", ".join(b["name"] for b in self.db.list_branches(run_id)) or "none"
+            raise ValueError(
+                f"Parent branch '{parent_branch}' not found in run '{run_id}'. Available branches: {available}"
+            )
 
-        parent_steps = [
-            s for s in self.db.list_steps(run_id, parent["id"]) if s["step_num"] <= from_step
-        ]
+        all_parent_steps = self.db.list_steps(run_id, parent["id"])
+        parent_steps = [s for s in all_parent_steps if s["step_num"] <= from_step]
         if not parent_steps or parent_steps[-1]["step_num"] != from_step:
-            raise ValueError(f"Step {from_step} not found on branch '{parent_branch}'")
+            valid = ", ".join(str(s["step_num"]) for s in all_parent_steps) or "none"
+            raise ValueError(
+                f"Step {from_step} not found on branch '{parent_branch}'. Valid steps: {valid}"
+            )
 
         new_branch = self.db.create_branch(
             run_id=run_id,
