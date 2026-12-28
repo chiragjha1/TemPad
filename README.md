@@ -1,6 +1,6 @@
 # TemPad
 
-A local time-travel and branching engine for AI agents. Think `git` + `rr` + `mitmproxy` for tool-using loops.
+A local time-travel and branching engine for AI agents. A combination of `git` + `rr` + `mitmproxy` for tool-using loops.
 
 TemPad records both LLM/API traffic and local state (filesystem and databases) at every step. When an agent breaks on step 12, you can rewind to step 11, fork parallel branches with different prompts or models, and replay steps 1-10 offline without paying for tokens again.
 
