@@ -5,8 +5,12 @@
 ## Install
 
 ```bash
-pip install -e .
+pip install tempad
 ```
+
+Quick try without installing: `uvx tempad demo`
+
+PyPI: https://pypi.org/project/tempad/
 
 Requires Python 3.11+ and Git.
 

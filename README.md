@@ -29,6 +29,18 @@ TemPad fixes that by tying a local record/replay proxy to step-level workspace s
 Requires Python 3.11+ and Git.
 
 ```bash
+pip install tempad
+```
+
+Try it without installing:
+
+```bash
+uvx tempad demo
+```
+
+From source:
+
+```bash
 git clone https://github.com/chiragjha1/TemPad.git
 cd TemPad
 pip install -e .
