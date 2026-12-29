@@ -11,7 +11,7 @@ from tempad.diff import diff_branches, format_branch_diff
 from tempad.engine import BranchVariant, TemPadEngine
 
 
-def run_demo() -> dict[str, Any]:
+def run_demo(output_dir: Path | str | None = None) -> dict[str, Any]:
     """Run an end-to-end demo: fail on step 3, rewind to step 2, fork 2 branches, diff, export."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         ws = Path(tmpdir)
@@ -48,7 +48,8 @@ def run_demo() -> dict[str, Any]:
         engine.record_step("add_jwt_sub", {"status": "ok"}, run_id=run_id, branch_id=br_fix["id"])
 
         report = diff_branches(engine, run_id, "main", "fix-jwt")
-        bundle_path = export_bundle(run_id, ws / "demo_run.tempad", workspace_dir=ws)
+        out_dir = Path(output_dir).resolve() if output_dir is not None else ws
+        bundle_path = export_bundle(run_id, out_dir / "demo_run.tempad", workspace_dir=ws)
         return {
             "run_id": run_id,
             "diff_report": report,

@@ -48,7 +48,15 @@ VIEWER_HTML = """<!doctype html>
       for (const run of data.runs) {
         const div = document.createElement('div');
         div.className = 'card';
-        div.innerHTML = `<div><strong>${run.name}</strong></div><div class="badge">${run.id} &middot; ${run.status}</div>`;
+        const titleWrap = document.createElement('div');
+        const strong = document.createElement('strong');
+        strong.textContent = run.name;
+        titleWrap.appendChild(strong);
+        const badge = document.createElement('div');
+        badge.className = 'badge';
+        badge.textContent = `${run.id} \u00b7 ${run.status}`;
+        div.appendChild(titleWrap);
+        div.appendChild(badge);
         div.onclick = () => loadRun(run.id);
         sidebar.appendChild(div);
       }
@@ -67,7 +75,14 @@ VIEWER_HTML = """<!doctype html>
           const card = document.createElement('div');
           card.className = 'card';
           const title = document.createElement('div');
-          title.innerHTML = `<strong>Step ${st.step_num}: ${st.action_type}</strong> <span class="badge">${st.git_sha.slice(0,10)}</span>`;
+          const strong = document.createElement('strong');
+          strong.textContent = `Step ${st.step_num}: ${st.action_type}`;
+          const badge = document.createElement('span');
+          badge.className = 'badge';
+          badge.textContent = st.git_sha.slice(0, 10);
+          title.appendChild(strong);
+          title.appendChild(document.createTextNode(' '));
+          title.appendChild(badge);
           card.appendChild(title);
           if (st.llm_calls.length) {
             const pre = document.createElement('pre');

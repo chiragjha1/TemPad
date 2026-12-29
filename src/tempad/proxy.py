@@ -41,6 +41,7 @@ class ProxyState:
     replay_cursors: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     http_client: httpx.AsyncClient | None = None
     on_request_complete: Callable[[str, dict[str, Any]], str | None] | None = None
+    allow_divergence: bool = False
 
     def reset_cursors(self) -> None:
         self.replay_cursors.clear()
@@ -72,6 +73,7 @@ def create_proxy_app(
     on_request_complete: Callable[[str, dict[str, Any]], str | None] | None = None,
     openai_target: str | None = None,
     anthropic_target: str | None = None,
+    allow_divergence: bool = False,
 ) -> FastAPI:
     resolved_mode = (
         mode or os.environ.get("TEMPAD_MODE") or os.environ.get("TEMPAD_PROXY_MODE", "RECORD")
@@ -101,6 +103,7 @@ def create_proxy_app(
         mock_rules=dict(mock_rules or {}),
         http_client=http_client,
         on_request_complete=on_request_complete,
+        allow_divergence=allow_divergence,
     )
 
     app = FastAPI(title="TemPad Record/Replay Proxy")
@@ -201,6 +204,27 @@ def create_proxy_app(
                     headers={"X-Tempad-Cache": "MISS"},
                 )
 
+            if state.mode == "AUTO" and not state.allow_divergence and state.run_id and state.branch_id:
+                br = state.db.get_branch(state.branch_id)
+                if br is not None and br.get("parent_branch_id") is not None:
+                    fork_step = int(br.get("fork_step") or 0)
+                    replayed_so_far = sum(
+                        v for k, v in state.replay_cursors.items() if k.startswith(f"{state.branch_id}:")
+                    )
+                    if replayed_so_far < fork_step:
+                        return JSONResponse(
+                            status_code=409,
+                            content={
+                                "error": "tempad_prefix_divergence",
+                                "message": (
+                                    f"Request diverged from replayed prefix at call {replayed_so_far + 1} "
+                                    f"(fork_step={fork_step}). Pass --allow-divergence to continue live."
+                                ),
+                                "request_hash": req_hash,
+                            },
+                            headers={"X-Tempad-Cache": "DIVERGED"},
+                        )
+
         # 3. Provider-scoped routing (never leak Anthropic keys to OpenAI)
         raw_path = full_path.lstrip("/")
         if raw_path.startswith("openai/"):
@@ -237,6 +261,8 @@ def create_proxy_app(
             )
 
         upstream_url = f"{target_base}{upstream_path}"
+        if request.url.query:
+            upstream_url = f"{upstream_url}?{request.url.query}"
         headers = {
             k: v
             for k, v in request.headers.items()

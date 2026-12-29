@@ -92,6 +92,12 @@ def init_cmd(workspace_dir: str, backend: str) -> None:
     show_default=True,
     help="Create a new snapshot step on every proxied LLM request.",
 )
+@click.option(
+    "--allow-divergence",
+    is_flag=True,
+    default=False,
+    help="Allow forwarding upstream if a request diverges from the replayed prefix.",
+)
 @click.argument("command", nargs=-1, required=True)
 def run_cmd(
     name: str | None,
@@ -102,9 +108,19 @@ def run_cmd(
     mode: str | None,
     target: str | None,
     auto_checkpoint: bool,
+    allow_divergence: bool,
     command: tuple[str, ...],
 ) -> None:
     """Execute a command under the local TemPad proxy and snapshot monitor."""
+    # Abort before running the command if the requested port is already bound
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as exc:
+            raise click.ClickException(
+                f"Port {port} is already in use. Choose another port with --port."
+            ) from exc
+
     ws = Path.cwd()
     newly_initialized = not (ws / ".tempad" / "config.json").exists()
     engine = TemPadEngine(ws)
@@ -160,14 +176,25 @@ def run_cmd(
             )
             return step["id"]
 
+    orig_openai = os.environ.get("OPENAI_BASE_URL")
+    openai_target = None
+    if orig_openai:
+        openai_target = orig_openai.rstrip("/")
+        if openai_target.endswith("/v1"):
+            openai_target = openai_target[:-3]
+    anthropic_target = os.environ.get("ANTHROPIC_BASE_URL")
+
     app = create_proxy_app(
         db=engine.db,
         mode=resolved_mode,
         default_target=target,
+        openai_target=openai_target,
+        anthropic_target=anthropic_target,
         run_id=run_id,
         branch_id=branch_id,
         step_id=step_id,
         on_request_complete=_on_request_complete if auto_checkpoint else None,
+        allow_divergence=allow_divergence,
     )
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
@@ -397,9 +424,20 @@ def test_cmd(
 @main.command("demo")
 def demo_cmd() -> None:
     """Run a self-contained demo (fail, rewind, fork, diff, export)."""
-    res = run_demo()
+    res = run_demo(output_dir=Path.cwd())
     click.echo(res["formatted_diff"], nl=False)
-    click.echo("Demo completed (temporary workspace cleaned up).")
+    click.echo(f"Exported bundle: {res['bundle_path']}")
+
+
+@main.command("undo")
+def undo_cmd() -> None:
+    """Undo the most recent rewind and restore the previous workspace state."""
+    engine = TemPadEngine(Path.cwd())
+    try:
+        data = engine.undo()
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Undid rewind to step {data['step_num']} on branch {data['branch_name']}")
 
 
 @main.command("ui")

@@ -21,6 +21,8 @@ class ShadowGitBackend(SnapshotBackend):
     def _run_git(self, args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
         cmd = [
             "git",
+            "-c",
+            "core.autocrlf=false",
             f"--git-dir={self.git_dir}",
             f"--work-tree={self.workspace_dir}",
             *args,

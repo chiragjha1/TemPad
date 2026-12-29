@@ -156,27 +156,100 @@ def export_bundle(
 
         with zipfile.ZipFile(out, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(manifest_path, arcname="manifest.json")
-            zf.write(filtered_db_path, arcname="tape.sqlite")
 
             if git_dir.exists():
                 git_bundle_path = tmp / "workspace.bundle"
-                subprocess.run(
-                    [
-                        "git",
-                        f"--git-dir={git_dir}",
-                        "bundle",
-                        "create",
-                        str(git_bundle_path),
-                        "--all",
-                    ],
-                    cwd=str(ws),
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                    shell=False,
-                )
+                sha_map: dict[str, str] = {}
+                temp_refs: list[str] = []
+                for idx, st in enumerate(steps):
+                    old_sha = st["git_sha"]
+                    if old_sha in sha_map:
+                        continue
+                    tree_res = subprocess.run(
+                        ["git", f"--git-dir={git_dir}", "rev-parse", f"{old_sha}^{{tree}}"],
+                        cwd=str(ws),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        shell=False,
+                    )
+                    tree_sha = tree_res.stdout.strip()
+                    # Create parentless commit so earlier runs' history is never bundled
+                    new_res = subprocess.run(
+                        [
+                            "git",
+                            "-c",
+                            "user.name=tempad",
+                            "-c",
+                            "user.email=tempad@local",
+                            f"--git-dir={git_dir}",
+                            "commit-tree",
+                            tree_sha,
+                            "-m",
+                            f"{run_id}:step-{st['step_num']}",
+                        ],
+                        cwd=str(ws),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        shell=False,
+                    )
+                    new_sha = new_res.stdout.strip()
+                    sha_map[old_sha] = new_sha
+                    ref_name = f"refs/heads/tempad-export-{idx}"
+                    subprocess.run(
+                        ["git", f"--git-dir={git_dir}", "update-ref", ref_name, new_sha],
+                        cwd=str(ws),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        shell=False,
+                    )
+                    temp_refs.append(ref_name)
+
+                # Rewrite exported tape.sqlite steps.git_sha to match the isolated commits
+                if sha_map:
+                    dst_db = TemPadDB(filtered_db_path)
+                    conn = dst_db.connect()
+                    try:
+                        for old_sha, new_sha in sha_map.items():
+                            conn.execute(
+                                "UPDATE steps SET git_sha = ? WHERE git_sha = ?",
+                                (new_sha, old_sha),
+                            )
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    # Re-write tape.sqlite into the zip
+                try:
+                    subprocess.run(
+                        [
+                            "git",
+                            f"--git-dir={git_dir}",
+                            "bundle",
+                            "create",
+                            str(git_bundle_path),
+                            *temp_refs,
+                        ],
+                        cwd=str(ws),
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                        shell=False,
+                    )
+                finally:
+                    for ref_name in temp_refs:
+                        subprocess.run(
+                            ["git", f"--git-dir={git_dir}", "update-ref", "-d", ref_name],
+                            cwd=str(ws),
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            shell=False,
+                        )
                 zf.write(git_bundle_path, arcname="workspace.bundle")
-            elif cow_dir.exists():
+            zf.write(filtered_db_path, arcname="tape.sqlite")
+            if not git_dir.exists() and cow_dir.exists():
                 for item in cow_dir.rglob("*"):
                     if item.is_file():
                         arc = "cow_snapshots/" + item.relative_to(cow_dir).as_posix()

@@ -154,6 +154,22 @@ class TemPadEngine:
                 f"Step {step_num} not found on branch '{branch}'. Valid steps: {valid}"
             )
 
+        # Save pre-rewind workspace state so `tempad undo` can restore it
+        undo_sha = self.snapshotter.capture(f"undo:{run_id}:{branch}:{step_num}")
+        self.db_snapshotter.capture(undo_sha)
+        (self.tempad_dir / "UNDO.json").write_text(
+            json.dumps(
+                {
+                    "sha": undo_sha,
+                    "run_id": run_id,
+                    "branch_id": br["id"],
+                    "branch_name": br["name"],
+                    "step_num": self.active_step_num,
+                }
+            ),
+            encoding="utf-8",
+        )
+
         self.snapshotter.restore(step["git_sha"])
         self.db_snapshotter.restore(step["git_sha"])
         self.active_run_id = run_id
@@ -228,6 +244,18 @@ class TemPadEngine:
         self.active_step_id = last_new_step["id"]
         self._save_head(run_id, new_branch["id"], new_branch["name"])
         return {"branch": new_branch, "step": last_new_step}
+
+    def undo(self) -> dict[str, Any]:
+        """Restore the workspace snapshot saved immediately before the last rewind."""
+        undo_path = self.tempad_dir / "UNDO.json"
+        if not undo_path.exists():
+            raise ValueError("Nothing to undo (no prior rewind snapshot found).")
+        data = json.loads(undo_path.read_text(encoding="utf-8"))
+        sha = str(data["sha"])
+        self.snapshotter.restore(sha)
+        self.db_snapshotter.restore(sha)
+        undo_path.unlink()
+        return data
 
     def diff_steps(self, step_id_a: str, step_id_b: str) -> str:
         sa = self.db.get_step(step_id_a)
