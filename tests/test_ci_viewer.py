@@ -41,3 +41,19 @@ def test_ci_runner_and_viewer_api(tmp_path: Path) -> None:
         diff_resp = client.get(f"/api/diff/{started['step']['id']}/{s1['id']}")
         assert diff_resp.status_code == 200
         assert "+ok" in diff_resp.json()["diff"]
+
+
+def test_ci_runner_blocks_untrusted_sql_dump(tmp_path: Path) -> None:
+    import zipfile
+
+    engine = TemPadEngine(tmp_path)
+    started = engine.start_run("sql-rce-test")
+    run_id = started["run"]["id"]
+    bundle_path = export_bundle(run_id, tmp_path / "unsafe.tempad", workspace_dir=tmp_path)
+
+    with zipfile.ZipFile(bundle_path, mode="a") as zf:
+        zf.writestr("db_snapshots/s0/postgres.sql", "\\! echo pwned\n")
+
+    res = run_bundle_tests(bundle_path)
+    assert res["ok"] is False
+    assert any("Blocked untrusted SQL" in e for e in res["errors"])

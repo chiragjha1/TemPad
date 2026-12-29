@@ -34,6 +34,8 @@ class ProxyState:
     run_id: str | None = None
     branch_id: str | None = None
     step_id: str | None = None
+    openai_target: str = "https://api.openai.com"
+    anthropic_target: str = "https://api.anthropic.com"
     hermetic: bool = False
     mock_rules: dict[str, Any] = field(default_factory=dict)
     replay_cursors: dict[str, int] = field(default_factory=lambda: defaultdict(int))
@@ -68,6 +70,8 @@ def create_proxy_app(
     mock_rules: dict[str, Any] | None = None,
     http_client: httpx.AsyncClient | None = None,
     on_request_complete: Callable[[str, dict[str, Any]], str | None] | None = None,
+    openai_target: str | None = None,
+    anthropic_target: str | None = None,
 ) -> FastAPI:
     resolved_mode = (
         mode or os.environ.get("TEMPAD_MODE") or os.environ.get("TEMPAD_PROXY_MODE", "RECORD")
@@ -86,6 +90,13 @@ def create_proxy_app(
         run_id=run_id or os.environ.get("TEMPAD_RUN_ID"),
         branch_id=branch_id or os.environ.get("TEMPAD_BRANCH_ID"),
         step_id=step_id or os.environ.get("TEMPAD_STEP_ID"),
+        openai_target=(
+            openai_target or os.environ.get("TEMPAD_OPENAI_TARGET_URL", "https://api.openai.com")
+        ).rstrip("/"),
+        anthropic_target=(
+            anthropic_target
+            or os.environ.get("TEMPAD_ANTHROPIC_TARGET_URL", "https://api.anthropic.com")
+        ).rstrip("/"),
         hermetic=resolved_hermetic,
         mock_rules=dict(mock_rules or {}),
         http_client=http_client,
@@ -134,17 +145,25 @@ def create_proxy_app(
                 headers={"X-Tempad-Cache": "MOCK", "X-Tempad-Request-Hash": req_hash},
             )
 
-        # 2. REPLAY, AUTO, or hermetic cache lookup
+        # 2. REPLAY, AUTO, or hermetic cache lookup (branch lineage aware)
         if state.mode in {"REPLAY", "AUTO"} or state.hermetic:
-            matches = state.db.find_llm_calls_by_hash(
-                req_hash,
-                run_id=state.run_id,
-                branch_id=state.branch_id,
-            )
-            cursor = state.replay_cursors[req_hash]
+            if state.run_id and state.branch_id:
+                matches = state.db.find_llm_calls_by_hash_lineage(
+                    req_hash,
+                    run_id=state.run_id,
+                    branch_id=state.branch_id,
+                )
+            else:
+                matches = state.db.find_llm_calls_by_hash(
+                    req_hash,
+                    run_id=state.run_id,
+                    branch_id=state.branch_id,
+                )
+            cursor_key = f"{state.branch_id or ''}:{req_hash}"
+            cursor = state.replay_cursors[cursor_key]
             if cursor < len(matches):
                 record = matches[cursor]
-                state.replay_cursors[req_hash] = cursor + 1
+                state.replay_cursors[cursor_key] = cursor + 1
                 resp_text = record["response_json"]
                 if resp_text.lstrip().startswith("data:") or bool(parsed_body.get("stream")):
                     return StreamingResponse(
@@ -182,9 +201,42 @@ def create_proxy_app(
                     headers={"X-Tempad-Cache": "MISS"},
                 )
 
-        # 3. RECORD / AUTO cache-miss forwarding
-        target_base = request.headers.get("X-Tempad-Target", state.default_target).rstrip("/")
-        upstream_url = f"{target_base}{endpoint}"
+        # 3. Provider-scoped routing (never leak Anthropic keys to OpenAI)
+        raw_path = full_path.lstrip("/")
+        if raw_path.startswith("openai/"):
+            target_base = request.headers.get("X-Tempad-Target", state.openai_target).rstrip("/")
+            upstream_path = "/" + raw_path[len("openai/") :].lstrip("/")
+            provider = "openai"
+        elif raw_path.startswith("anthropic/"):
+            target_base = request.headers.get("X-Tempad-Target", state.anthropic_target).rstrip("/")
+            upstream_path = "/" + raw_path[len("anthropic/") :].lstrip("/")
+            provider = "anthropic"
+        else:
+            target_base = request.headers.get("X-Tempad-Target", state.default_target).rstrip("/")
+            upstream_path = endpoint
+            provider = (
+                "anthropic"
+                if "anthropic" in target_base
+                else ("openai" if "openai" in target_base else "http")
+            )
+
+        # Defense-in-depth: refuse to send Anthropic credentials to api.openai.com
+        lower_headers = {k.lower(): v for k, v in request.headers.items()}
+        has_anthropic_cred = (
+            "x-api-key" in lower_headers
+            or "anthropic-version" in lower_headers
+            or "sk-ant-" in lower_headers.get("authorization", "")
+        )
+        if has_anthropic_cred and "api.openai.com" in target_base.lower():
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "tempad_provider_mismatch",
+                    "message": "Refusing to forward Anthropic credentials to api.openai.com.",
+                },
+            )
+
+        upstream_url = f"{target_base}{upstream_path}"
         headers = {
             k: v
             for k, v in request.headers.items()
@@ -217,7 +269,6 @@ def create_proxy_app(
             if new_step_id is not None:
                 state.step_id = new_step_id
         if state.step_id is not None:
-            provider = "openai" if "openai" in target_base else "http"
             state.db.record_llm_call(
                 step_id=state.step_id,
                 provider=provider,

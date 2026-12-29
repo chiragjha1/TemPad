@@ -30,6 +30,81 @@ def _detect_backend(tempad_dir: Path) -> str:
     return "git"
 
 
+def _export_filtered_db(src_db: TemPadDB, run_id: str, dst_path: Path) -> None:
+    """Create a fresh SQLite DB containing only rows belonging to run_id."""
+    dst_db = TemPadDB(dst_path)
+    run = src_db.get_run(run_id)
+    if run is None:
+        raise ValueError(f"Run '{run_id}' not found")
+    branches = src_db.list_branches(run_id)
+    steps = src_db.list_steps(run_id)
+    calls = []
+    for st in steps:
+        calls.extend(src_db.list_llm_calls(st["id"]))
+
+    conn = dst_db.connect()
+    try:
+        conn.execute(
+            "INSERT INTO runs (id, name, created_at, status) VALUES (?, ?, ?, ?)",
+            (run["id"], run["name"], run["created_at"], run["status"]),
+        )
+        for br in branches:
+            conn.execute(
+                """
+                INSERT INTO branches (id, run_id, name, parent_branch_id, fork_step, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    br["id"],
+                    br["run_id"],
+                    br["name"],
+                    br["parent_branch_id"],
+                    br["fork_step"],
+                    br["created_at"],
+                ),
+            )
+        for st in steps:
+            conn.execute(
+                """
+                INSERT INTO steps (id, run_id, branch_id, step_num, action_type, git_sha, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    st["id"],
+                    st["run_id"],
+                    st["branch_id"],
+                    st["step_num"],
+                    st["action_type"],
+                    st["git_sha"],
+                    st["metadata_json"],
+                    st["created_at"],
+                ),
+            )
+        for c in calls:
+            conn.execute(
+                """
+                INSERT INTO llm_calls (
+                    id, step_id, provider, endpoint, request_hash,
+                    request_json, response_json, status_code, latency_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    c["id"],
+                    c["step_id"],
+                    c["provider"],
+                    c["endpoint"],
+                    c["request_hash"],
+                    c["request_json"],
+                    c["response_json"],
+                    c["status_code"],
+                    c["latency_ms"],
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def export_bundle(
     run_id: str,
     output_path: Path | str,
@@ -71,14 +146,17 @@ def export_bundle(
         "step_count": len(steps),
     }
 
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         tmp = Path(tmpdir)
         manifest_path = tmp / "manifest.json"
         manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
 
+        filtered_db_path = tmp / "tape.sqlite"
+        _export_filtered_db(db, run_id, filtered_db_path)
+
         with zipfile.ZipFile(out, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(manifest_path, arcname="manifest.json")
-            zf.write(db_path, arcname="tape.sqlite")
+            zf.write(filtered_db_path, arcname="tape.sqlite")
 
             if git_dir.exists():
                 git_bundle_path = tmp / "workspace.bundle"

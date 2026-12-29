@@ -77,7 +77,7 @@ class DatabaseSnapshotter:
 
         return {"sqlite": captured, "postgres": pg_dump_file}
 
-    def restore(self, snapshot_id: str) -> None:
+    def restore(self, snapshot_id: str, allow_unsafe_sql: bool = False) -> None:
         snap_dir = self.store_dir / snapshot_id
         if not snap_dir.exists():
             return
@@ -87,6 +87,11 @@ class DatabaseSnapshotter:
                 continue
             rel = item.relative_to(snap_dir)
             if rel.as_posix() == "postgres.sql":
+                if not allow_unsafe_sql:
+                    raise PermissionError(
+                        "Refusing to execute untrusted postgres.sql via psql. "
+                        "Pass --allow-unsafe-sql to override."
+                    )
                 if self.pg_uri and shutil.which("psql"):
                     subprocess.run(
                         ["psql", self.pg_uri, "-f", str(item)],

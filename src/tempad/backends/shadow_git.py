@@ -78,7 +78,10 @@ class ShadowGitBackend(SnapshotBackend):
                 step_label,
             ]
         )
-        return self._run_git(["rev-parse", "HEAD"]).stdout.strip()
+        sha = self._run_git(["rev-parse", "HEAD"]).stdout.strip()
+        # Pin every captured commit to a ref so git reset --hard during rewind never orphans it
+        self._run_git(["update-ref", f"refs/tempad/steps/{sha}", sha])
+        return sha
 
     def restore(self, snapshot_id: str) -> None:
         self._run_git(["reset", "--hard", snapshot_id])

@@ -177,8 +177,12 @@ def run_cmd(
     proxy_url = f"http://127.0.0.1:{port}"
     env = os.environ.copy()
     env["TEMPAD_PROXY_URL"] = proxy_url
-    env["OPENAI_BASE_URL"] = proxy_url
-    env["ANTHROPIC_BASE_URL"] = proxy_url
+    if target:
+        env["OPENAI_BASE_URL"] = proxy_url
+        env["ANTHROPIC_BASE_URL"] = proxy_url
+    else:
+        env["OPENAI_BASE_URL"] = f"{proxy_url}/openai/v1"
+        env["ANTHROPIC_BASE_URL"] = f"{proxy_url}/anthropic"
     env["TEMPAD_RUN_ID"] = run_id
     env["TEMPAD_BRANCH_ID"] = branch_id
 
@@ -354,15 +358,26 @@ def import_cmd(bundle_path: str, target_dir: str) -> None:
     help="Relative path expected to exist after offline replay.",
 )
 @click.option("--max-steps", default=None, type=int, help="Maximum allowed step count.")
+@click.option(
+    "--allow-unsafe-sql",
+    is_flag=True,
+    default=False,
+    help="Allow executing raw .sql dumps from trusted bundles via psql.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output structured JSON.")
 def test_cmd(
-    bundle_path: str, assert_files: tuple[str, ...], max_steps: int | None, as_json: bool
+    bundle_path: str,
+    assert_files: tuple[str, ...],
+    max_steps: int | None,
+    allow_unsafe_sql: bool,
+    as_json: bool,
 ) -> None:
     """Replay a .tempad bundle offline in CI and assert invariants."""
     result = run_bundle_tests(
         bundle_path,
         assert_files=list(assert_files),
         max_steps=max_steps,
+        allow_unsafe_sql=allow_unsafe_sql,
     )
     if as_json:
         click.echo(json.dumps(result))
@@ -384,7 +399,7 @@ def demo_cmd() -> None:
     """Run a self-contained demo (fail, rewind, fork, diff, export)."""
     res = run_demo()
     click.echo(res["formatted_diff"], nl=False)
-    click.echo(f"Exported bundle: {res['bundle_path']}")
+    click.echo("Demo completed (temporary workspace cleaned up).")
 
 
 @main.command("ui")

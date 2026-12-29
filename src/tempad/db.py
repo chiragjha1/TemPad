@@ -308,3 +308,56 @@ class TemPadDB:
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()
         return [dict(r) for r in rows]
+
+    def find_llm_calls_by_hash_lineage(
+        self,
+        request_hash: str,
+        run_id: str,
+        branch_id: str,
+    ) -> list[dict[str, Any]]:
+        """Find cached LLM calls matching request_hash along the branch lineage."""
+        lineage: list[tuple[str, int | None]] = []
+        current = self.get_branch(branch_id)
+        max_step: int | None = None
+        while current is not None:
+            lineage.append((current["id"], max_step))
+            parent_id = current.get("parent_branch_id")
+            if not parent_id:
+                break
+            max_step = current.get("fork_step")
+            current = self.get_branch(parent_id)
+
+        lineage.reverse()
+        seen_keys: set[tuple[int, str, str]] = set()
+        results: list[dict[str, Any]] = []
+        with self.connect() as conn:
+            for bid, step_limit in lineage:
+                if step_limit is None:
+                    rows = conn.execute(
+                        """
+                        SELECT c.*, s.step_num
+                        FROM llm_calls c
+                        JOIN steps s ON c.step_id = s.id
+                        WHERE c.request_hash = ? AND s.run_id = ? AND s.branch_id = ?
+                        ORDER BY s.step_num ASC, c.rowid ASC
+                        """,
+                        (request_hash, run_id, bid),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT c.*, s.step_num
+                        FROM llm_calls c
+                        JOIN steps s ON c.step_id = s.id
+                        WHERE c.request_hash = ? AND s.run_id = ? AND s.branch_id = ? AND s.step_num <= ?
+                        ORDER BY s.step_num ASC, c.rowid ASC
+                        """,
+                        (request_hash, run_id, bid, step_limit),
+                    ).fetchall()
+                for row in rows:
+                    d = dict(row)
+                    key = (int(d["step_num"]), d["request_hash"], d["response_json"])
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        results.append(d)
+        return results

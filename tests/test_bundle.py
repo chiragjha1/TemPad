@@ -62,3 +62,45 @@ def test_export_and_import_cow_bundle(tmp_path: Path) -> None:
     assert manifest["backend"] == "cow"
     assert (dst / ".tempad" / "cow_snapshots" / "cow_step1" / "hello.txt").read_text(encoding="utf-8") == "cow data\n"
     assert json.loads((dst / ".tempad" / "config.json").read_text(encoding="utf-8"))["backend"] == "cow"
+
+
+def test_export_bundle_isolates_runs(tmp_path: Path) -> None:
+    from tempad.db import TemPadDB
+
+    ws = tmp_path / "ws"
+    dst = tmp_path / "dst"
+    engine = TemPadEngine(ws)
+    run_a = engine.start_run("run-a")["run"]["id"]
+    (ws / "a.txt").write_text("a\n", encoding="utf-8")
+    engine.record_step("edit", {"file": "a.txt"})
+
+    run_b = engine.start_run("run-b")["run"]["id"]
+    (ws / "b.txt").write_text("secret-b\n", encoding="utf-8")
+    engine.record_step("edit", {"file": "b.txt"})
+
+    bundle = export_bundle(run_a, tmp_path / "only_a.tempad", workspace_dir=ws)
+    import_bundle(bundle, dst)
+    imported_db = TemPadDB(dst / ".tempad" / "tempad.db")
+    assert imported_db.get_run(run_a) is not None
+    assert imported_db.get_run(run_b) is None
+    assert len(imported_db.list_runs()) == 1
+
+
+def test_rewind_then_export_bundle_includes_all_steps(tmp_path: Path) -> None:
+    from tempad.ci import run_bundle_tests
+
+    ws = tmp_path / "rew_ws"
+    engine = TemPadEngine(ws)
+    run_id = engine.start_run("rew-run")["run"]["id"]
+
+    (ws / "f.txt").write_text("step1\n", encoding="utf-8")
+    engine.record_step("write", {"n": 1})
+    (ws / "f.txt").write_text("step2\n", encoding="utf-8")
+    engine.record_step("write", {"n": 2})
+    (ws / "f.txt").write_text("step3\n", encoding="utf-8")
+    engine.record_step("write", {"n": 3})
+
+    engine.rewind(run_id, 1, branch="main")
+    bundle = export_bundle(run_id, tmp_path / "after_rewind.tempad", workspace_dir=ws)
+    result = run_bundle_tests(bundle, assert_files=["f.txt"])
+    assert result["ok"] is True, result["errors"]

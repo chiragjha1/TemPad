@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,27 @@ def run_bundle_tests(
     bundle_path: Path | str,
     assert_files: list[str] | None = None,
     max_steps: int | None = None,
+    allow_unsafe_sql: bool = False,
 ) -> dict[str, Any]:
     """Import a .tempad bundle offline, restore final state, and validate assertions."""
     errors: list[str] = []
+
+    # Reject bundles containing raw .sql dumps unless explicitly allowed
+    if not allow_unsafe_sql:
+        with zipfile.ZipFile(bundle_path, mode="r") as zf:
+            sql_entries = [name for name in zf.namelist() if name.lower().endswith(".sql")]
+            if sql_entries:
+                return {
+                    "ok": False,
+                    "run_id": None,
+                    "branch": None,
+                    "step_count": 0,
+                    "errors": [
+                        f"Blocked untrusted SQL dump(s) in bundle ({', '.join(sql_entries)}). "
+                        "Pass --allow-unsafe-sql only if you trust the bundle source."
+                    ],
+                }
+
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
         target = Path(tmpdir)
         manifest = import_bundle(bundle_path, target)
@@ -38,7 +57,7 @@ def run_bundle_tests(
         if steps:
             last_sha = steps[-1]["git_sha"]
             engine.snapshotter.restore(last_sha)
-            engine.db_snapshotter.restore(last_sha)
+            engine.db_snapshotter.restore(last_sha, allow_unsafe_sql=allow_unsafe_sql)
 
         for rel_file in assert_files or []:
             candidate = target / rel_file

@@ -11,7 +11,7 @@ def test_cli_workflow(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
 
-    res_init = runner.invoke(main, ["init"])
+    res_init = runner.invoke(main, ["init", "--backend", "git"])
     assert res_init.exit_code == 0
     assert (tmp_path / ".tempad" / "shadow.git").exists()
 
